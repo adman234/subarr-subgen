@@ -1,19 +1,19 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: subarr-subgen <subarr@localhost>
-Date: Sun, 8 Nov 2026 22:00:52 +0000
-Subject: [PATCH] 0070: bump patch rev to v4.40
+Date: Mon, 30 Nov 2026 12:00:00 +0000
+Subject: [PATCH] 0072: bump patch rev to v4.41
 
-Moves the rev past upstream's v4.40. This fork's v4.40 carries upstream's
-0065 (/batch skip_reasons) plus the fork's Parakeet backend (0064, 0067,
-0068) and per-request translate naming (0069). Upstream's own rev bump
-(its 0066, v4.39 -> v4.40) is not in this series because the fork never
-carried upstream's v4.39 bump; this patch replaces both.
+Moves the rev to upstream's v4.41. This fork's v4.41 carries upstream's
+0065 (/batch skip_reasons) and 0067 (per-file task naming) plus the fork's
+Parakeet backend (0064, 0069, 0070) and webhook language (0071). Upstream's
+own rev bumps (its 0064, 0066 and 0068) are not in this series because the
+fork never carried the v4.39 bump they build on; this patch replaces them.
 ---
  subgen.py | 2 +-
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/subgen.py b/subgen.py
-index b839600..edaabe7 100644
+index 30bad61..b3f80ab 100644
 --- a/subgen.py
 +++ b/subgen.py
 @@ -2,7 +2,7 @@ subgen_version = '2026.08.1'
@@ -21,7 +21,7 @@ index b839600..edaabe7 100644
  # can detect our extended capabilities (audio_language_override, etc.) and
  # degrade gracefully against vanilla mccloud/subgen which lacks them.
 -subarr_subgen_patch_rev = 'v4.38'
-+subarr_subgen_patch_rev = 'v4.40'
++subarr_subgen_patch_rev = 'v4.41'
  
  """
  ENVIRONMENT VARIABLES DOCUMENTATION
