@@ -199,7 +199,7 @@ rm -f /var/lib/docker/unraid/images/subarr-subgen-parakeet-icon.png
   - ~10 min after the queue empties: `Parakeet backend: models unloaded`
 
 ### CI / build
-- **`fork-image.yml`** runs on push to `main` and on manual dispatch:
+- **`fork-image.yml`** runs on push to `main`, weekly (Sunday 06:00 UTC) and on manual dispatch:
   - **smoke job:** apply patches → validate → pytest → real-model smoke test.
     It downloads Parakeet int8 + Whisper tiny and transcribes JFK; the first
     real run took 12 s including download.
