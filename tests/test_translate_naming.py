@@ -17,7 +17,7 @@ import pytest
 
 UPSTREAM = pathlib.Path(__file__).resolve().parent.parent / "upstream"
 SUBGEN = UPSTREAM / "subgen.py"
-FUNCS = ("define_subtitle_language_naming", "name_subtitle")
+FUNCS = ("_effective_task", "define_subtitle_language_naming", "name_subtitle")
 
 
 def _load(**globals_):
@@ -25,7 +25,7 @@ def _load(**globals_):
         pytest.skip("run scripts/apply-patches.sh first")
     tree = ast.parse(SUBGEN.read_text(encoding="utf-8"))
     defs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in FUNCS}
-    if len(defs) != 2:
+    if len(defs) != len(FUNCS):
         pytest.skip("naming functions not found - run scripts/apply-patches.sh")
     # no skip when 0067 is missing: the per-request tests must FAIL on the old naming
     sys.path.insert(0, str(UPSTREAM))
@@ -68,7 +68,7 @@ def test_per_request_transcribe_on_a_translate_instance_keeps_the_source_languag
 
 @pytest.mark.parametrize("global_task,suffix", [("translate", "en"), ("transcribe", "ko")])
 def test_no_task_keeps_the_old_global_behaviour(global_task, suffix):
-    # should_skip_file's expected-output check calls name_subtitle without a task
+    # a caller that has no per-request task falls back to the global setting
     ns = _load(transcribe_or_translate=global_task)
     assert ns["name_subtitle"](VIDEO, korean(ns)) == STEM + f".subgen.small.{suffix}.srt"
 
