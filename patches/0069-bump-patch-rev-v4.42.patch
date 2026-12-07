@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Mon, 7 Dec 2026 12:00:00 +1100
+Subject: [PATCH] 0069: bump patch rev to v4.42
+
+Security rebuild, no code change. Measured inside the published r21
+image: 33 packages pending from jammy-security (libc6, openssl and
+libssl3, krb5, apt, perl-base, ca-certificates and others). The rev
+moves so the two images are distinguishable.
+---
+diff --git a/subgen.py b/subgen.py
+index 538404a..0000000 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -2,7 +2,7 @@ subgen_version = '2026.08.1'
+ # [v4.3 PATCH] subarr-subgen patch-stack revision, surfaced via /queue so subarr
+ # can detect our extended capabilities (audio_language_override, etc.) and
+ # degrade gracefully against vanilla mccloud/subgen which lacks them.
+-subarr_subgen_patch_rev = 'v4.41'
++subarr_subgen_patch_rev = 'v4.42'
+ 
+ """
+ ENVIRONMENT VARIABLES DOCUMENTATION
