@@ -6,14 +6,16 @@ vulnerabilities:
   - id: CVE-2026-112940 # GHSA-v4x8-3wr5-3wq8
     purls:
       - "pkg:pypi/filelock@3.32.3"
-    expired_at: 2026-12-15
+    expired_at: 2027-01-31
     statement: >-
       Not affected: vulnerable code not in execute path. The flaw is in
       filelock's SQLite-backed ReadWriteLock (the lock database is reopened by
       name, so a planted symlink or journal file redirects writes). Measured
-      in the r17 image on 2026-10-29: the only filelock names imported anywhere
-      in site-packages are FileLock, BaseFileLock, SoftFileLock and Timeout
-      (huggingface_hub, torch); nothing imports ReadWriteLock. The fix cannot
+      again on 2026-12-08 in the image built from the 2026.12.4 port (no torch,
+      filelock 3.32.3, Python 3.10.12): the only package outside filelock that
+      imports it is huggingface_hub, the only names it imports are FileLock,
+      BaseFileLock, SoftFileLock and Timeout, and no file outside filelock
+      names ReadWriteLock. The fix cannot
       be installed here: every patched release (>= 4.2.1) requires Python
       >= 3.11 and the image is jammy with Python 3.10, while the last
       3.10-compatible release (4.1.0) is still inside the vulnerable range.
