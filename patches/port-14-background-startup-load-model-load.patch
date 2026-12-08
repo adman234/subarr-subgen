@@ -1,0 +1,385 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Tue, 8 Dec 2026 14:55:01 +1100
+Subject: [PATCH 14/18] 0002: the startup model load runs on a thread; /queue
+ model_load (loading, downloading, failed)
+
+---
+ subgen.py                                     |  48 +++-
+ .../fixtures/queue_contract_r22.json          |   7 +-
+ tests/subarr_port/test_model_load_state.py    | 210 ++++++++++++++++++
+ tests/subarr_port/test_queue_contract.py      |   1 +
+ tests/subarr_port/test_startup_family.py      |   4 +-
+ 5 files changed, 265 insertions(+), 5 deletions(-)
+ create mode 100644 tests/subarr_port/test_model_load_state.py
+
+diff --git a/subgen.py b/subgen.py
+index 98ddee3..4785e81 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -424,6 +424,11 @@ _CONFIG_SWITCH_IDLE = {"state": "idle", "model": None, "compute_type": None,
+                        "reason": None, "detail": None, "rolled_back": None}
+ _config_switch_lock = Lock()
+ _config_switch_state = dict(_CONFIG_SWITCH_IDLE)  # state: idle, switching, done or failed
++# [PATCH 0002] The model load that is running, or the last one when it failed, served as
++# /queue model_load.
++_MODEL_LOAD_IDLE = {"state": "idle", "error": None}
++_model_load_state_lock = Lock()
++_model_load_state = dict(_MODEL_LOAD_IDLE)  # state: idle, loading, downloading or failed
+ 
+ 
+ @contextmanager
+@@ -1541,6 +1546,7 @@ def queue_status():
+         "model": whisper_model,
+         "compute_type": compute_type,
+         "config_switch": _config_switch_snapshot(),  # [PATCH 0029]
++        "model_load": _model_load_snapshot(),  # [PATCH 0002]
+         "subarr_subgen_patch_rev": subarr_subgen_patch_rev,
+         "subarr_subgen_release_tag": subarr_subgen_release_tag,
+         "capabilities": {
+@@ -3269,6 +3275,28 @@ def release_cuda_pool_after_failed_load(device_index=0):
+     return before, after
+ 
+ 
++def _set_model_load_state(state: str, error=None) -> None:
++    with _model_load_state_lock:
++        _model_load_state.update({"state": state, "error": error})
++
++
++def _model_load_snapshot() -> dict:
++    with _model_load_state_lock:
++        return dict(_model_load_state)
++
++
++def _model_on_disk() -> bool:
++    """[PATCH 0002] True when faster-whisper can load whisper_model without a download."""
++    if os.path.isdir(whisper_model):
++        return True
++    try:
++        import faster_whisper
++        faster_whisper.download_model(whisper_model, local_files_only=True, cache_dir=model_location)
++        return True
++    except Exception:
++        return False
++
++
+ def start_model():
+     global model
+     if transcribe_backend == 'whispercpp':
+@@ -3279,11 +3307,19 @@ def start_model():
+             logging.debug("Model was purged, need to re-create")
+             _preload_cuda_libraries()
+             import faster_whisper
++            # [PATCH 0002] /queue model_load says that a load is running, and whether it downloads first
++            if _model_on_disk():
++                _set_model_load_state("loading")
++            else:
++                logging.info(f"Model '{whisper_model}' is not in {model_location}: downloading it first, which can take several minutes")
++                _set_model_load_state("downloading")
+             try:
+                 model = faster_whisper.WhisperModel(whisper_model, download_root=model_location, device=transcribe_device, cpu_threads=whisper_threads, num_workers=concurrent_transcriptions, compute_type=compute_type)
+-            except Exception:
++            except Exception as e:
++                _set_model_load_state("failed", str(e)[:300])
+                 release_cuda_pool_after_failed_load()  # [PATCH 0058]
+                 raise
++            _set_model_load_state("idle")
+ 
+ def _fw_language(detected) -> str:
+     """Language code from faster-whisper's detect_language().
+@@ -5096,6 +5132,14 @@ def startup_model_check():
+     return True
+ 
+ 
++def start_startup_model_check():
++    """[PATCH 0002] Run the startup model load on its own thread, so the server answers at once.
++    A job that arrives during the load waits for it in start_model()."""
++    thread = threading.Thread(target=startup_model_check, name="startup-model-check", daemon=True)
++    thread.start()
++    return thread
++
++
+ if __name__ == "__main__":
+     import uvicorn
+     logging.info(f"Subgen v{subgen_version}")
+@@ -5116,5 +5160,5 @@ if __name__ == "__main__":
+     else:
+         logging.info(f"Backend: faster-whisper, Transcribe device: {transcribe_device}, Model: {whisper_model}")
+     os.environ["KMP_DUPLICATE_LIB_OK"]="TRUE"
+-    startup_model_check()  # [PATCH 0002]
++    start_startup_model_check()  # [PATCH 0002]
+     uvicorn.run("__main__:app", host="0.0.0.0", port=int(webhookport), reload=reload_script_on_change, use_colors=True)
+diff --git a/tests/subarr_port/fixtures/queue_contract_r22.json b/tests/subarr_port/fixtures/queue_contract_r22.json
+index 4aaba76..b2fe2dc 100644
+--- a/tests/subarr_port/fixtures/queue_contract_r22.json
++++ b/tests/subarr_port/fixtures/queue_contract_r22.json
+@@ -1,5 +1,5 @@
+ {
+-  "source": "GET /queue on the running subgen-next container (image v2026.08.1-r22, patch rev v4.42), captured 2026-12-07. JSON types only, no values. Keys and their order are the live response. The unions (str|null, bool|null) are from the patched pin source, where the live value was null at capture time.",
++  "source": "GET /queue on the running subgen-next container (image v2026.08.1-r22, patch rev v4.42), captured 2026-12-07. JSON types only, no values. Keys and their order are the live response. The unions (str|null, bool|null) are from the patched pin source, where the live value was null at capture time. model_load is not in r22: the 2026.12.4 port added it.",
+   "top_level": {
+     "queued": "list",
+     "processing": "list",
+@@ -10,6 +10,7 @@
+     "model": "str",
+     "compute_type": "str",
+     "config_switch": "dict",
++    "model_load": "dict",
+     "subarr_subgen_patch_rev": "str",
+     "subarr_subgen_release_tag": "str",
+     "capabilities": "dict"
+@@ -47,6 +48,10 @@
+     "detail": "str|null",
+     "rolled_back": "bool|null"
+   },
++  "model_load": {
++    "state": "str",
++    "error": "str|null"
++  },
+   "queue_row": {
+     "path": "str",
+     "type": "str"
+diff --git a/tests/subarr_port/test_model_load_state.py b/tests/subarr_port/test_model_load_state.py
+new file mode 100644
+index 0000000..d79b5f5
+--- /dev/null
++++ b/tests/subarr_port/test_model_load_state.py
+@@ -0,0 +1,210 @@
++import os, sys
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
++import subgen
++
++import json
++import logging
++import threading
++import types
++
++import fastapi.testclient
++import pytest
++
++FIXTURE = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "queue_contract_r22.json"), encoding="utf-8"))
++IDLE = {"state": "idle", "error": None}
++DOWNLOAD_LINE = "Model 'medium' is not in /models: downloading it first, which can take several minutes"
++
++object.__setattr__(sys.modules["faster_whisper"], "WhisperModel", sys.modules["faster_whisper"].WhisperModel)
++object.__setattr__(sys.modules["faster_whisper"], "download_model", sys.modules["faster_whisper"].download_model)
++
++
++@pytest.fixture
++def load(monkeypatch):
++    """The real start_model with everything around the load stubbed. l.seen holds, for every
++    WhisperModel call, (the model_load snapshot at that moment, whether the load lock was held).
++    Set l.error to make WhisperModel raise it, l.on_disk to answer _model_on_disk, l.release_error
++    to make the CUDA pool release raise. l.real_on_disk is the unstubbed _model_on_disk."""
++    l = types.SimpleNamespace(error=None, on_disk=True, release_error=None, seen=[], disk_calls=[], released=[])
++    l.real_on_disk = subgen._model_on_disk
++
++    def whisper_model(*args, **kwargs):
++        l.seen.append((subgen._model_load_snapshot(), subgen.model_load_lock._is_owned()))
++        if l.error is not None:
++            raise l.error
++        return "the model"
++
++    def on_disk():
++        l.disk_calls.append(1)
++        return l.on_disk
++
++    def release(*args):
++        l.released.append(subgen._model_load_snapshot())
++        if l.release_error is not None:
++            raise l.release_error
++
++    monkeypatch.setattr(subgen, "transcribe_backend", "faster-whisper")
++    monkeypatch.setattr(subgen, "model", None)
++    monkeypatch.setattr(subgen, "whisper_model", "medium")
++    monkeypatch.setattr(subgen, "model_location", "/models")
++    monkeypatch.setattr(subgen, "_preload_cuda_libraries", lambda: None)
++    monkeypatch.setattr(sys.modules["faster_whisper"], "WhisperModel", whisper_model)
++    monkeypatch.setattr(subgen, "release_cuda_pool_after_failed_load", release)
++    monkeypatch.setattr(subgen, "_model_on_disk", on_disk)
++    monkeypatch.setattr(subgen, "_model_load_state", dict(IDLE))
++    l.queue = lambda: fastapi.testclient.TestClient(subgen.app).get("/queue").json()
++    return l
++
++
++def _messages(caplog, level):
++    return [rec.getMessage() for rec in caplog.records if rec.levelno == level]
++
++
++def test_m1_idle_at_rest_and_where_the_key_sits(load):
++    assert subgen._model_load_snapshot() == IDLE
++    body = load.queue()
++    assert body["model_load"] == IDLE
++    assert list(body).index("model_load") == list(body).index("config_switch") + 1
++    assert list(body["model_load"]) == list(FIXTURE["model_load"]) == ["state", "error"]
++
++
++def test_m2_a_load_from_disk(load, caplog):
++    with caplog.at_level(logging.INFO):
++        subgen.start_model()
++    assert load.seen == [({"state": "loading", "error": None}, True)]
++    assert load.disk_calls == [1]
++    assert subgen.model == "the model"
++    assert subgen._model_load_snapshot() == IDLE
++    assert _messages(caplog, logging.INFO) == []
++
++
++def test_m3_a_model_that_must_be_downloaded(load, caplog):
++    load.on_disk = False
++    with caplog.at_level(logging.INFO):
++        subgen.start_model()
++    assert load.seen == [({"state": "downloading", "error": None}, True)]
++    assert subgen._model_load_snapshot() == IDLE
++    assert _messages(caplog, logging.INFO) == [DOWNLOAD_LINE]
++
++
++def test_m4_a_failed_load(load):
++    load.error = RuntimeError("no room")
++    with pytest.raises(RuntimeError, match="no room"):
++        subgen.start_model()
++    assert subgen._model_load_snapshot() == {"state": "failed", "error": "no room"}
++    assert load.queue()["model_load"] == {"state": "failed", "error": "no room"}
++    assert subgen.model is None
++    assert load.released == [{"state": "failed", "error": "no room"}]
++
++
++def test_m5_the_error_text_is_cut_at_300_characters(load):
++    load.error = RuntimeError("x" * 400)
++    with pytest.raises(RuntimeError):
++        subgen.start_model()
++    assert subgen._model_load_snapshot()["error"] == "x" * 300
++
++
++def test_m6_the_next_good_load_clears_the_failure(load):
++    load.error = RuntimeError("no room")
++    with pytest.raises(RuntimeError, match="no room"):
++        subgen.start_model()
++    load.error = None
++    subgen.start_model()
++    assert load.seen[-1] == ({"state": "loading", "error": None}, True)
++    assert subgen._model_load_snapshot() == IDLE
++
++
++def test_m7_a_failed_download(load):
++    load.on_disk = False
++    load.error = RuntimeError("offline")
++    with pytest.raises(RuntimeError):
++        subgen.start_model()
++    assert load.seen == [({"state": "downloading", "error": None}, True)]
++    assert subgen._model_load_snapshot() == {"state": "failed", "error": "offline"}
++
++
++def test_m8_the_release_failing_leaves_the_state_failed(load):
++    load.error = RuntimeError("no room")
++    load.release_error = RuntimeError("release")
++    with pytest.raises(RuntimeError):
++        subgen.start_model()
++    assert subgen._model_load_snapshot() == {"state": "failed", "error": "no room"}
++
++
++def test_m9_a_loaded_model_changes_nothing(load, monkeypatch):
++    monkeypatch.setattr(subgen, "model", "already")
++    monkeypatch.setattr(subgen, "_model_load_state", {"state": "failed", "error": "old"})
++    subgen.start_model()
++    assert load.seen == []
++    assert load.disk_calls == []
++    assert subgen.model == "already"
++    assert subgen._model_load_snapshot() == {"state": "failed", "error": "old"}
++
++
++def test_m10_whisper_cpp_never_reads_loading(load, monkeypatch):
++    monkeypatch.setattr(subgen, "transcribe_backend", "whispercpp")
++    monkeypatch.setattr(subgen, "_ensure_whispercpp_model", lambda: "/models/x.bin")
++    subgen.start_model()
++    assert load.seen == []
++    assert load.disk_calls == []
++    assert subgen._model_load_snapshot() == IDLE
++    assert load.queue()["model_load"] == IDLE
++
++
++def test_m11_on_disk_is_asked_of_faster_whisper(load, monkeypatch, tmp_path):
++    calls = []
++
++    def found(*args, **kwargs):
++        calls.append((args, kwargs))
++        return "/models/snapshot"
++
++    def missing(*args, **kwargs):
++        calls.append((args, kwargs))
++        raise OSError("not cached")
++
++    monkeypatch.setattr(sys.modules["faster_whisper"], "download_model", found)
++    assert load.real_on_disk() is True
++    assert calls == [(("medium",), {"local_files_only": True, "cache_dir": "/models"})]
++    monkeypatch.setattr(sys.modules["faster_whisper"], "download_model", missing)
++    assert load.real_on_disk() is False
++    assert len(calls) == 2
++    monkeypatch.setattr(subgen, "whisper_model", str(tmp_path))
++    assert load.real_on_disk() is True
++    assert len(calls) == 2
++
++
++def test_m12_the_startup_check_runs_on_a_named_daemon_thread(load, monkeypatch):
++    ran = []
++    monkeypatch.setattr(subgen, "startup_model_check", lambda: ran.append(1))
++    thread = subgen.start_startup_model_check()
++    thread.join(5)
++    assert thread.is_alive() is False
++    assert ran == [1]
++    assert thread.daemon is True
++    assert thread.name == "startup-model-check"
++
++
++def test_m13_queue_answers_while_another_thread_holds_the_load_lock(load):
++    taken = threading.Event()
++    release = threading.Event()
++    got = []
++
++    def holder():
++        with subgen.model_load_lock:
++            taken.set()
++            release.wait(10)
++
++    def reader():
++        got.append(load.queue()["model_load"])
++
++    holder_thread = threading.Thread(target=holder, daemon=True)
++    holder_thread.start()
++    assert taken.wait(5)
++    reader_thread = threading.Thread(target=reader, daemon=True)
++    reader_thread.start()
++    reader_thread.join(5)
++    try:
++        assert reader_thread.is_alive() is False
++        assert got == [IDLE]
++    finally:
++        release.set()
++        holder_thread.join(5)
+diff --git a/tests/subarr_port/test_queue_contract.py b/tests/subarr_port/test_queue_contract.py
+index caec04e..e0ddb9a 100644
+--- a/tests/subarr_port/test_queue_contract.py
++++ b/tests/subarr_port/test_queue_contract.py
+@@ -24,6 +24,7 @@ LANDED_TOP_LEVEL = [
+     "model",
+     "compute_type",
+     "config_switch",
++    "model_load",
+     "subarr_subgen_patch_rev",
+     "subarr_subgen_release_tag",
+     "capabilities",
+diff --git a/tests/subarr_port/test_startup_family.py b/tests/subarr_port/test_startup_family.py
+index 033cc85..3272b76 100644
+--- a/tests/subarr_port/test_startup_family.py
++++ b/tests/subarr_port/test_startup_family.py
+@@ -174,9 +174,9 @@ def test_u5_a_failing_unload_does_not_stop_startup(boot, caplog):
+     assert _messages(caplog, logging.ERROR) == ["Startup model unload failed: stuck"]
+ 
+ 
+-def test_u6_the_main_block_runs_it_directly_before_the_server():
++def test_u6_the_main_block_starts_it_on_a_thread_directly_before_the_server():
+     with open(subgen.__file__, encoding="utf-8") as f:
+         src = f.read()
+     main = src[src.index('if __name__ == "__main__":'):]
+     assert main.count("startup_model_check()") == 1
+-    assert '    startup_model_check()  # [PATCH 0002]\n    uvicorn.run(' in main
++    assert '    start_startup_model_check()  # [PATCH 0002]\n    uvicorn.run(' in main

@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Tue, 8 Dec 2026 14:43:15 +1100
+Subject: [PATCH 12/18] 0004: /batch answers 400 for a kwargs, task or
+ audio_language_override it cannot honour
+
+---
+ subgen.py                              |  22 +++--
+ tests/subarr_port/test_batch_family.py | 114 +++++++++++++++++++++----
+ 2 files changed, 115 insertions(+), 21 deletions(-)
+
+diff --git a/subgen.py b/subgen.py
+index ab5c67c..0c514c3 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -1719,6 +1719,11 @@ def receive_emby_webhook(
+ 
+     return ""
+     
++def _batch_refused(error: str):
++    # [PATCH 0004] /batch refuses the whole request and queues nothing
++    logging.warning(f"/batch refused: {error}")
++    return JSONResponse({"walked": 0, "error": error}, status_code=400)
++
+ @app.post("/batch")
+ def batch(
+         directory: str = Query(...),
+@@ -1734,7 +1739,8 @@ def batch(
+     # given (the scan walks that) and as it is mapped (the files are opened under that).
+     if not all(path_is_allowed(part) and path_is_allowed(path_mapping(part)) for part in directory.split("|")):
+         return JSONResponse({"walked": 0, "error": "directory is outside the allowed media root"}, status_code=403)
+-    # [PATCH 0014] Per-request kwargs for this scan. A value that is not a JSON object is ignored.
++    # [PATCH 0004] A per-request value that cannot be honoured is refused: a scan run without it
++    # would not be the scan the caller asked for.
+     kwargs_override = None
+     if kwargs:
+         try:
+@@ -1742,14 +1748,20 @@ def batch(
+         except (ValueError, RecursionError):
+             kwargs_override = None
+         if not isinstance(kwargs_override, dict):
+-            kwargs_override = None
+-            logging.warning("/batch kwargs is not a JSON object; ignoring it")
++            return _batch_refused("kwargs must be a JSON object")
++    if task and task not in ("transcribe", "translate"):
++        return _batch_refused("task must be transcribe or translate")
++    language_override = None
++    if audio_language_override:
++        language_override = LanguageCode.from_string(audio_language_override)
++        if language_override is LanguageCode.NONE:
++            return _batch_refused("audio_language_override names no language")
+     summary = transcribe_existing(
+         directory, LanguageCode.from_string(forceLanguage),
+         reverse=reverse,
+-        audio_language_override=LanguageCode.from_string(audio_language_override) if audio_language_override else None,
++        audio_language_override=language_override,
+         kwargs_override=kwargs_override,
+-        task_override=task if task in ("transcribe", "translate") else None,
++        task_override=task or None,
+         ignore_forced_override=True if ignore_forced else None,
+         bypass_skip=bypass_skip,
+     )
+diff --git a/tests/subarr_port/test_batch_family.py b/tests/subarr_port/test_batch_family.py
+index a009c12..caf9212 100644
+--- a/tests/subarr_port/test_batch_family.py
++++ b/tests/subarr_port/test_batch_family.py
+@@ -546,34 +546,54 @@ def test_b7_the_defaults(rig, monkeypatch):
+     ]
+ 
+ 
+-def test_b8_kwargs_that_are_not_a_json_object_are_ignored(rig, monkeypatch, caplog):
+-    calls = _record_scan_calls(monkeypatch)
++def test_b8_kwargs_that_are_not_a_json_object_answer_400(rig, monkeypatch, caplog):
++    def boom(*args, **kwargs):
++        raise AssertionError("scan ran")
++
++    monkeypatch.setattr(subgen, "transcribe_existing", boom)
+     with caplog.at_level(logging.WARNING):
+-        for value in ("not json", "[1]", "3"):
++        for value in ("not json", "[1]", "3", "null", " "):
+             caplog.clear()
+             r = rig.post(kwargs=value)
+-            assert r.status_code == 200
+-            assert calls[-1][2]["kwargs_override"] is None
+-            assert _messages(caplog, logging.WARNING) == ["/batch kwargs is not a JSON object; ignoring it"]
++            assert r.status_code == 400
++            assert r.json() == {"walked": 0, "error": "kwargs must be a JSON object"}
++            assert _messages(caplog, logging.WARNING) == ["/batch refused: kwargs must be a JSON object"]
++        calls = _record_scan_calls(monkeypatch)
+         caplog.clear()
+-        rig.post(kwargs="{}")
++        r = rig.post(kwargs="{}")
++        assert r.status_code == 200
+         assert calls[-1][2]["kwargs_override"] == {}
+         assert _messages(caplog, logging.WARNING) == []
+ 
+ 
+-def test_b9_an_unknown_task_falls_back(rig, monkeypatch):
+-    calls = _record_scan_calls(monkeypatch)
+-    rig.post(task="banana")
+-    assert calls[-1][2]["task_override"] is None
+-    rig.post(task="transcribe")
+-    assert calls[-1][2]["task_override"] == "transcribe"
++def test_b9_an_unknown_task_answers_400(rig, monkeypatch, caplog):
++    def boom(*args, **kwargs):
++        raise AssertionError("scan ran")
++
++    monkeypatch.setattr(subgen, "transcribe_existing", boom)
++    with caplog.at_level(logging.WARNING):
++        for value in ("banana", "Transcribe", " translate"):
++            caplog.clear()
++            r = rig.post(task=value)
++            assert r.status_code == 400
++            assert r.json() == {"walked": 0, "error": "task must be transcribe or translate"}
++            assert _messages(caplog, logging.WARNING) == ["/batch refused: task must be transcribe or translate"]
++        calls = _record_scan_calls(monkeypatch)
++        for value in ("transcribe", "translate"):
++            caplog.clear()
++            r = rig.post(task=value)
++            assert r.status_code == 200
++            assert calls[-1][2]["task_override"] == value
++        caplog.clear()
++        r = rig.post(task="")
++        assert r.status_code == 200
++        assert calls[-1][2]["task_override"] is None
+ 
+ 
+-def test_b10_ignore_forced_false_is_no_override_and_an_unknown_language_is_none(rig, monkeypatch):
++def test_b10_ignore_forced_false_is_no_override(rig, monkeypatch):
+     calls = _record_scan_calls(monkeypatch)
+-    rig.post(ignore_forced="false", audio_language_override="zz")
++    rig.post(ignore_forced="false")
+     assert calls[-1][2]["ignore_forced_override"] is None
+-    assert calls[-1][2]["audio_language_override"] is NONE
+ 
+ 
+ def test_b11_bypass_skip_end_to_end(rig):
+@@ -650,6 +670,68 @@ def test_b17_empty_kwargs_is_no_override_and_no_warning(rig, monkeypatch, caplog
+     assert _messages(caplog, logging.WARNING) == []
+ 
+ 
++def test_b18_an_audio_language_override_that_names_no_language_answers_400(rig, monkeypatch, caplog):
++    def boom(*args, **kwargs):
++        raise AssertionError("scan ran")
++
++    monkeypatch.setattr(subgen, "transcribe_existing", boom)
++    with caplog.at_level(logging.WARNING):
++        for value in ("zz", "banana", " "):
++            caplog.clear()
++            r = rig.post(audio_language_override=value)
++            assert r.status_code == 400
++            assert r.json() == {"walked": 0, "error": "audio_language_override names no language"}
++            assert _messages(caplog, logging.WARNING) == ["/batch refused: audio_language_override names no language"]
++        calls = _record_scan_calls(monkeypatch)
++        for value, expected in (("fr", FR), ("fre", FR), ("French", FR), (" JA ", JA)):
++            caplog.clear()
++            r = rig.post(audio_language_override=value)
++            assert r.status_code == 200
++            assert calls[-1][2]["audio_language_override"] is expected
++        caplog.clear()
++        r = rig.post(audio_language_override="")
++        assert r.status_code == 200
++        assert calls[-1][2]["audio_language_override"] is None
++
++
++def test_b19_the_403_comes_first_and_then_the_first_refusal_wins(rig, monkeypatch, caplog):
++    def boom(*args, **kwargs):
++        raise AssertionError("scan ran")
++
++    monkeypatch.setattr(subgen, "transcribe_existing", boom)
++    with caplog.at_level(logging.WARNING):
++        caplog.clear()
++        r = rig.post(directory="/etc", kwargs="[1]", task="banana", audio_language_override="zz")
++        assert r.status_code == 403
++        assert r.json() == {"walked": 0, "error": "directory is outside the allowed media root"}
++        assert _messages(caplog, logging.WARNING) == []
++        caplog.clear()
++        r = rig.post(kwargs="[1]", task="banana", audio_language_override="zz")
++        assert r.status_code == 400
++        assert r.json() == {"walked": 0, "error": "kwargs must be a JSON object"}
++        assert _messages(caplog, logging.WARNING) == ["/batch refused: kwargs must be a JSON object"]
++        caplog.clear()
++        r = rig.post(task="banana", audio_language_override="zz")
++        assert r.status_code == 400
++        assert r.json() == {"walked": 0, "error": "task must be transcribe or translate"}
++        assert _messages(caplog, logging.WARNING) == ["/batch refused: task must be transcribe or translate"]
++        caplog.clear()
++        r = rig.post(kwargs="{}", task="translate", audio_language_override="zz")
++        assert r.status_code == 400
++        assert r.json() == {"walked": 0, "error": "audio_language_override names no language"}
++        assert _messages(caplog, logging.WARNING) == ["/batch refused: audio_language_override names no language"]
++
++
++def test_b20_a_refused_request_queues_nothing(rig):
++    rig.media()
++    for params in ({"kwargs": "[1]"}, {"task": "banana"}, {"audio_language_override": "zz"}):
++        assert rig.post(**params).status_code == 400
++        with pytest.raises(queue.Empty):
++            _take(rig.q)
++    assert rig.post().json()["queued"] == 1
++    assert _take(rig.q)["path"].endswith("a.mkv")
++
++
+ def test_t21_one_file_counts_in_its_folder_entry(rig):
+     p = rig.media()
+     s = subgen.transcribe_existing(p, reverse=False)

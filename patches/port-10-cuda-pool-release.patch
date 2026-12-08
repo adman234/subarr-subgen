@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Tue, 8 Dec 2026 02:55:09 +1100
+Subject: [PATCH 10/18] 0058: release CUDA pool memory after a failed model
+ load
+
+---
+ subgen.py                           |  66 +++++++-
+ tests/subarr_port/test_cuda_pool.py | 229 ++++++++++++++++++++++++++++
+ 2 files changed, 294 insertions(+), 1 deletion(-)
+ create mode 100644 tests/subarr_port/test_cuda_pool.py
+
+diff --git a/subgen.py b/subgen.py
+index 783d9ac..7b3cf8c 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -3174,6 +3174,66 @@ def _ensure_whispercpp_model() -> str:
+     return whisper_cpp_model
+ 
+ 
++def release_cuda_pool_after_failed_load(device_index=0):
++    """[PATCH 0058] Give back the VRAM a failed model load leaves in the CUDA memory pool.
++
++    CTranslate2's default allocator frees into the device's default memory pool, which returns
++    memory to the driver only at the next synchronisation. After a failed load nothing
++    synchronises, so the partial weights stay reserved. Synchronise the primary context, then
++    trim the pool to zero. Uses the driver API, so it does not depend on which CUDA runtime
++    torch or CTranslate2 linked. Best effort: never raises. Returns the pool's reserved MiB as
++    (before, after), or None when it did not run.
++    """
++    device = str(transcribe_device).lower()
++    if not (device.startswith("cuda") or device == "gpu"):
++        return None
++    try:
++        cuda = ctypes.CDLL("libcuda.so.1")
++    except OSError:
++        return None
++    CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT = 5
++
++    def _ok(rc, what):
++        if rc != 0:
++            raise RuntimeError(f"{what} returned CUresult {rc}")
++
++    try:
++        _ok(cuda.cuInit(0), "cuInit")
++        dev = ctypes.c_int()
++        _ok(cuda.cuDeviceGet(ctypes.byref(dev), device_index), "cuDeviceGet")
++        ctx = ctypes.c_void_p()
++        _ok(cuda.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev), "cuDevicePrimaryCtxRetain")
++        try:
++            _ok(cuda.cuCtxPushCurrent_v2(ctx), "cuCtxPushCurrent")
++            try:
++                pool = ctypes.c_void_p()
++                _ok(cuda.cuDeviceGetDefaultMemPool(ctypes.byref(pool), dev), "cuDeviceGetDefaultMemPool")
++                reserved = ctypes.c_uint64()
++                _ok(cuda.cuMemPoolGetAttribute(pool, CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
++                                               ctypes.byref(reserved)), "cuMemPoolGetAttribute")
++                before = reserved.value >> 20
++                _ok(cuda.cuCtxSynchronize(), "cuCtxSynchronize")
++                _ok(cuda.cuMemPoolTrimTo(pool, ctypes.c_size_t(0)), "cuMemPoolTrimTo")
++                _ok(cuda.cuMemPoolGetAttribute(pool, CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT,
++                                               ctypes.byref(reserved)), "cuMemPoolGetAttribute")
++                after = reserved.value >> 20
++            finally:
++                cuda.cuCtxPopCurrent_v2(ctypes.byref(ctypes.c_void_p()))
++        finally:
++            cuda.cuDevicePrimaryCtxRelease_v2(dev)
++    except Exception as e:
++        logging.warning(f"Could not release CUDA memory after the failed model load: {e}. "
++                        "If VRAM stays held, restart subgen.")
++        return None
++    msg = (f"Released {max(before - after, 0)} MiB of CUDA memory held by the failed model load "
++           f"(memory pool {before} -> {after} MiB)")
++    if after > 0:
++        logging.warning(msg + f"; {after} MiB is still held. If it does not drop, restart subgen.")
++    else:
++        logging.info(msg)
++    return before, after
++
++
+ def start_model():
+     global model
+     if transcribe_backend == 'whispercpp':
+@@ -3184,7 +3244,11 @@ def start_model():
+             logging.debug("Model was purged, need to re-create")
+             _preload_cuda_libraries()
+             import faster_whisper
+-            model = faster_whisper.WhisperModel(whisper_model, download_root=model_location, device=transcribe_device, cpu_threads=whisper_threads, num_workers=concurrent_transcriptions, compute_type=compute_type)
++            try:
++                model = faster_whisper.WhisperModel(whisper_model, download_root=model_location, device=transcribe_device, cpu_threads=whisper_threads, num_workers=concurrent_transcriptions, compute_type=compute_type)
++            except Exception:
++                release_cuda_pool_after_failed_load()  # [PATCH 0058]
++                raise
+ 
+ def _fw_language(detected) -> str:
+     """Language code from faster-whisper's detect_language().
+diff --git a/tests/subarr_port/test_cuda_pool.py b/tests/subarr_port/test_cuda_pool.py
+new file mode 100644
+index 0000000..08d23c4
+--- /dev/null
++++ b/tests/subarr_port/test_cuda_pool.py
+@@ -0,0 +1,229 @@
++import os, sys
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
++import subgen
++
++import logging
++import types
++
++import pytest
++
++MIB = 1 << 20
++
++FULL_ORDER = [
++    "cuInit", "cuDeviceGet", "cuDevicePrimaryCtxRetain", "cuCtxPushCurrent_v2",
++    "cuDeviceGetDefaultMemPool", "cuMemPoolGetAttribute", "cuCtxSynchronize", "cuMemPoolTrimTo",
++    "cuMemPoolGetAttribute", "cuCtxPopCurrent_v2", "cuDevicePrimaryCtxRelease_v2",
++]
++
++
++class _FakeCuda:
++    """Stands in for libcuda.so.1. Every driver function returns 0, or the code registered in
++    `fail` under its name. cuMemPoolGetAttribute writes the next value of `reserved_mib` (in
++    bytes) into the ctypes object it is given by reference; the last value repeats."""
++    def __init__(self, reserved_mib=(2200, 0), fail=None):
++        self.calls = []
++        self.reserved = [mib * MIB for mib in reserved_mib]
++        self.fail = fail or {}
++        self.reads = 0
++
++    def __getattr__(self, name):
++        def call(*args):
++            self.calls.append((name, args))
++            if name == "cuMemPoolGetAttribute":
++                args[2]._obj.value = self.reserved[min(self.reads, len(self.reserved) - 1)]
++                self.reads += 1
++            return self.fail.get(name, 0)
++        return call
++
++    def names(self):
++        return [name for name, args in self.calls]
++
++
++@pytest.fixture
++def gpu(monkeypatch):
++    """transcribe_device is "cuda" and ctypes.CDLL hands out g.lib (a _FakeCuda) for every
++    library name, recording the names in g.opened. Set g.lib to an OSError to make the load
++    of the library fail."""
++    g = types.SimpleNamespace(lib=_FakeCuda(), opened=[])
++
++    def cdll(name, *args, **kwargs):
++        g.opened.append(name)
++        if isinstance(g.lib, Exception):
++            raise g.lib
++        return g.lib
++
++    monkeypatch.setattr(subgen, "transcribe_device", "cuda")
++    monkeypatch.setattr(subgen.ctypes, "CDLL", cdll)
++    return g
++
++
++def _messages(caplog, level):
++    return [rec.getMessage() for rec in caplog.records if rec.levelno == level]
++
++
++@pytest.fixture
++def loader(monkeypatch):
++    """The real start_model with everything around the load stubbed. l.released counts the calls
++    of release_cuda_pool_after_failed_load; set l.error to make WhisperModel raise it."""
++    l = types.SimpleNamespace(released=[], error=None, built=[])
++
++    def whisper_model(*args, **kwargs):
++        l.built.append(args)
++        if l.error is not None:
++            raise l.error
++        return "the model"
++
++    monkeypatch.setattr(subgen, "transcribe_backend", "faster-whisper")
++    monkeypatch.setattr(subgen, "model", None)
++    monkeypatch.setattr(subgen, "_preload_cuda_libraries", lambda: None)
++    monkeypatch.setattr(sys.modules["faster_whisper"], "WhisperModel", whisper_model)
++    monkeypatch.setattr(subgen, "release_cuda_pool_after_failed_load", lambda *a: l.released.append(a))
++    return l
++
++object.__setattr__(sys.modules["faster_whisper"], "WhisperModel", sys.modules["faster_whisper"].WhisperModel)
++
++
++def test_p1_not_a_cuda_device(gpu, monkeypatch, caplog):
++    for device in ("cpu", "auto", "CPU"):
++        monkeypatch.setattr(subgen, "transcribe_device", device)
++        with caplog.at_level(logging.INFO):
++            assert subgen.release_cuda_pool_after_failed_load() is None
++    assert gpu.opened == []
++
++
++def test_p2_the_driver_library_is_missing(gpu, caplog):
++    gpu.lib = OSError("no libcuda")
++    with caplog.at_level(logging.INFO):
++        assert subgen.release_cuda_pool_after_failed_load() is None
++    assert gpu.opened == ["libcuda.so.1"]
++    assert _messages(caplog, logging.WARNING) == []
++
++
++def test_p3_everything_is_released(gpu, caplog):
++    with caplog.at_level(logging.INFO):
++        assert subgen.release_cuda_pool_after_failed_load() == (2200, 0)
++    assert gpu.lib.names() == FULL_ORDER
++    assert _messages(caplog, logging.INFO) == [
++        "Released 2200 MiB of CUDA memory held by the failed model load (memory pool 2200 -> 0 MiB)"
++    ]
++    assert _messages(caplog, logging.WARNING) == []
++
++
++def test_p4_some_memory_stays(gpu, caplog):
++    gpu.lib = _FakeCuda(reserved_mib=(2200, 512))
++    with caplog.at_level(logging.INFO):
++        assert subgen.release_cuda_pool_after_failed_load() == (2200, 512)
++    assert _messages(caplog, logging.WARNING) == [
++        "Released 1688 MiB of CUDA memory held by the failed model load (memory pool 2200 -> 512 MiB); 512 MiB is still held. If it does not drop, restart subgen."
++    ]
++    assert _messages(caplog, logging.INFO) == []
++
++
++def test_p5_a_driver_call_fails_in_the_middle(gpu, caplog):
++    gpu.lib = _FakeCuda(fail={"cuCtxSynchronize": 2})
++    with caplog.at_level(logging.INFO):
++        assert subgen.release_cuda_pool_after_failed_load() is None
++    assert _messages(caplog, logging.WARNING) == [
++        "Could not release CUDA memory after the failed model load: cuCtxSynchronize returned CUresult 2. If VRAM stays held, restart subgen."
++    ]
++    assert gpu.lib.names() == [
++        "cuInit", "cuDeviceGet", "cuDevicePrimaryCtxRetain", "cuCtxPushCurrent_v2",
++        "cuDeviceGetDefaultMemPool", "cuMemPoolGetAttribute", "cuCtxSynchronize",
++        "cuCtxPopCurrent_v2", "cuDevicePrimaryCtxRelease_v2",
++    ]
++
++
++def test_p6_the_driver_does_not_start(gpu, caplog):
++    gpu.lib = _FakeCuda(fail={"cuInit": 100})
++    with caplog.at_level(logging.INFO):
++        assert subgen.release_cuda_pool_after_failed_load() is None
++    assert gpu.lib.names() == ["cuInit"]
++    warnings = _messages(caplog, logging.WARNING)
++    assert len(warnings) == 1
++    assert "cuInit returned CUresult 100" in warnings[0]
++
++
++def test_p7_the_context_cannot_be_made_current(gpu, caplog):
++    gpu.lib = _FakeCuda(fail={"cuCtxPushCurrent_v2": 3})
++    with caplog.at_level(logging.INFO):
++        assert subgen.release_cuda_pool_after_failed_load() is None
++    assert gpu.lib.names() == [
++        "cuInit", "cuDeviceGet", "cuDevicePrimaryCtxRetain", "cuCtxPushCurrent_v2",
++        "cuDevicePrimaryCtxRelease_v2",
++    ]
++    warnings = _messages(caplog, logging.WARNING)
++    assert len(warnings) == 1
++    assert "cuCtxPushCurrent returned CUresult 3" in warnings[0]
++
++
++def test_p8_the_device_names_that_count_as_cuda(gpu, monkeypatch, caplog):
++    for device in ("cuda", "CUDA", "cuda:1", "gpu", "GPU"):
++        monkeypatch.setattr(subgen, "transcribe_device", device)
++        gpu.lib = _FakeCuda()
++        with caplog.at_level(logging.INFO):
++            assert subgen.release_cuda_pool_after_failed_load() == (2200, 0)
++
++
++def test_p9_the_arguments_of_the_driver_calls(gpu, caplog):
++    with caplog.at_level(logging.INFO):
++        assert subgen.release_cuda_pool_after_failed_load(1) == (2200, 0)
++    calls = {name: args for name, args in gpu.lib.calls}
++    assert calls["cuInit"] == (0,)
++    assert calls["cuDeviceGet"][1] == 1
++    assert calls["cuMemPoolTrimTo"][1].value == 0
++    pool_attribute_args = [args for name, args in gpu.lib.calls if name == "cuMemPoolGetAttribute"]
++    assert [args[1] for args in pool_attribute_args] == [5, 5]
++    gpu.lib = _FakeCuda()
++    with caplog.at_level(logging.INFO):
++        assert subgen.release_cuda_pool_after_failed_load() == (2200, 0)
++    calls = {name: args for name, args in gpu.lib.calls}
++    assert calls["cuDeviceGet"][1] == 0
++
++
++def test_p10_a_pool_that_grew(gpu, caplog):
++    gpu.lib = _FakeCuda(reserved_mib=(100, 300))
++    with caplog.at_level(logging.INFO):
++        assert subgen.release_cuda_pool_after_failed_load() == (100, 300)
++    warnings = _messages(caplog, logging.WARNING)
++    assert len(warnings) == 1
++    assert warnings[0].startswith("Released 0 MiB of CUDA memory")
++
++
++def test_s1_a_failed_load_releases_and_re_raises(loader):
++    loader.error = RuntimeError("CUDA out of memory")
++    with pytest.raises(RuntimeError, match="CUDA out of memory"):
++        subgen.start_model()
++    assert loader.released == [()]
++    assert subgen.model is None
++
++
++def test_s2_a_good_load_releases_nothing(loader):
++    subgen.start_model()
++    assert subgen.model == "the model"
++    assert loader.released == []
++    assert len(loader.built) == 1
++
++
++def test_s3_a_loaded_model_is_not_loaded_again(loader, monkeypatch):
++    monkeypatch.setattr(subgen, "model", "kept")
++    loader.error = RuntimeError("must not load")
++    subgen.start_model()
++    assert loader.built == []
++    assert loader.released == []
++
++
++def test_s4_whisper_cpp_does_not_use_it(loader, monkeypatch):
++    monkeypatch.setattr(subgen, "transcribe_backend", "whispercpp")
++    loader.error = RuntimeError("must not load")
++    monkeypatch.setattr(subgen, "_ensure_whispercpp_model", lambda: "cpp")
++    subgen.start_model()
++    assert loader.built == []
++    assert loader.released == []
++
++    def boom():
++        raise RuntimeError("no cpp model")
++
++    monkeypatch.setattr(subgen, "_ensure_whispercpp_model", boom)
++    with pytest.raises(RuntimeError):
++        subgen.start_model()
++    assert loader.released == []

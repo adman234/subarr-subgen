@@ -82,7 +82,7 @@ container starts, and `--install` re-installs upstream's `requirements.txt` over
 the pinned dependency set. This image ships a *patched* `subgen.py` and pins its
 dependencies at build time, so either would replace what you pulled: the first
 swaps every patch for vanilla code while the image tag still claims a patch rev,
-the second moves faster-whisper / ctranslate2 / stable-ts out from under the
+the second moves faster-whisper / ctranslate2 out from under the
 baked `SUBGEN_KWARGS` and the CUDA build they were chosen against. The
 symptom of the first is a `404` on `/queue` and subarr quietly dropping to compat mode with no
 explanation ([#59](https://github.com/coaxk/subarr-subgen/issues/59)).

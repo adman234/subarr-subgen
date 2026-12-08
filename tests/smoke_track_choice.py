@@ -1,6 +1,6 @@
 """Runtime smoke for the #633 track-choice contract (patch 0062).
 
-Run INSIDE the built image (the patched tree needs torch, faster_whisper, av...),
+Run INSIDE the built image (the patched tree needs faster_whisper, av...),
 with the PATCHED upstream tree mounted:
 
     docker run --rm -v "$PWD/upstream:/work:ro" -v "$PWD/tests:/smoke:ro"       -w /work -e PYTHONPATH=/work --entrypoint python3       ghcr.io/coaxk/subarr-subgen:<tag> /smoke/smoke_track_choice.py

@@ -1,7 +1,7 @@
 """Runtime smoke for patch 0054: a direct task can never be claimed while the
 model is being unloaded (subarr-subgen#69).
 
-Run INSIDE the built image (the patched tree needs torch, faster_whisper, av...):
+Run INSIDE the built image (the patched tree needs faster_whisper, av...):
 
     docker run --rm -v "$PWD/upstream:/work:ro" -v "$PWD/tests:/smoke:ro" \
       -w /work -e PYTHONPATH=/work --entrypoint python3 \

@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Tue, 8 Dec 2026 20:22:27 +1100
+Subject: [PATCH 18/18] 0071: start_model waits for a model cleanup that is
+ already unloading
+
+---
+ subgen.py                                     |   5 +
+ .../test_start_model_waits_for_cleanup.py     | 110 ++++++++++++++++++
+ 2 files changed, 115 insertions(+)
+ create mode 100644 tests/subarr_port/test_start_model_waits_for_cleanup.py
+
+diff --git a/subgen.py b/subgen.py
+index 34ba1d5..83c2d98 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -3313,6 +3313,11 @@ def start_model():
+     if transcribe_backend == 'whispercpp':
+         _ensure_whispercpp_model()
+         return
++    # [PATCH 0071] perform_model_cleanup() holds model_cleanup_lock from its idle check to
++    # the end of the unload. Passing through the lock here means a cleanup that is already
++    # unloading finishes first, and the model is then loaded again below.
++    with model_cleanup_lock:
++        pass
+     with model_load_lock:
+         if model is None:
+             logging.debug("Model was purged, need to re-create")
+diff --git a/tests/subarr_port/test_start_model_waits_for_cleanup.py b/tests/subarr_port/test_start_model_waits_for_cleanup.py
+new file mode 100644
+index 0000000..ef371a0
+--- /dev/null
++++ b/tests/subarr_port/test_start_model_waits_for_cleanup.py
+@@ -0,0 +1,110 @@
++import os
++import sys
++
++sys.path.insert(
++    0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++)
++import subgen
++
++import pytest
++
++from .test_model_load_state import load  # noqa: E402,F401
++
++
++class _Gate:
++    """Stands in for subgen.model_cleanup_lock. events lists 'enter' and 'exit' in order,
++    load_lock_held holds whether the load lock was owned at each enter, and on_enter (when set)
++    runs inside the enter, as a cleanup that finishes while the caller waits would."""
++
++    def __init__(self, on_enter=None):
++        self.events = []
++        self.load_lock_held = []
++        self.on_enter = on_enter
++
++    def __enter__(self):
++        self.events.append("enter")
++        self.load_lock_held.append(subgen.model_load_lock._is_owned())
++        if self.on_enter is not None:
++            self.on_enter()
++        return self
++
++    def __exit__(self, *exc):
++        self.events.append("exit")
++        return False
++
++
++def test_s1_a_cleanup_that_finishes_during_the_wait_leaves_the_caller_a_new_model(
++    load, monkeypatch
++):
++    monkeypatch.setattr(subgen, "model", "the old model")
++    gate = _Gate(on_enter=lambda: setattr(subgen, "model", None))
++    monkeypatch.setattr(subgen, "model_cleanup_lock", gate)
++    subgen.start_model()
++    assert subgen.model == "the model"
++    assert len(load.seen) == 1
++
++
++def test_s2_the_cleanup_lock_is_released_before_the_load(load, monkeypatch):
++    gate = _Gate()
++    monkeypatch.setattr(subgen, "model_cleanup_lock", gate)
++    at_load = []
++    monkeypatch.setattr(
++        sys.modules["faster_whisper"],
++        "WhisperModel",
++        lambda *a, **k: at_load.append(list(gate.events)) or "the model",
++    )
++    subgen.start_model()
++    assert at_load == [["enter", "exit"]]
++    assert gate.events == ["enter", "exit"]
++
++
++def test_s3_a_loaded_model_is_kept_and_the_lock_is_still_passed(load, monkeypatch):
++    monkeypatch.setattr(subgen, "model", "the old model")
++    gate = _Gate()
++    monkeypatch.setattr(subgen, "model_cleanup_lock", gate)
++    subgen.start_model()
++    assert gate.events == ["enter", "exit"]
++    assert subgen.model == "the old model"
++    assert load.seen == []
++
++
++def test_s4_the_cleanup_lock_is_taken_before_the_load_lock(load, monkeypatch):
++    gate = _Gate()
++    monkeypatch.setattr(subgen, "model_cleanup_lock", gate)
++    subgen.start_model()
++    assert gate.load_lock_held == [False]
++
++
++def test_s5_whispercpp_does_not_touch_the_cleanup_lock(load, monkeypatch):
++    gate = _Gate()
++    calls = []
++    monkeypatch.setattr(subgen, "model_cleanup_lock", gate)
++    monkeypatch.setattr(subgen, "transcribe_backend", "whispercpp")
++    monkeypatch.setattr(subgen, "_ensure_whispercpp_model", lambda: calls.append(1))
++    subgen.start_model()
++    assert gate.events == []
++    assert calls == [1]
++    assert load.seen == []
++
++
++@pytest.mark.parametrize("error", [None, RuntimeError("CUDA out of memory")])
++def test_s6_the_real_cleanup_lock_is_free_after_the_call(load, error):
++    load.error = error
++    if error is None:
++        subgen.start_model()
++    else:
++        with pytest.raises(RuntimeError, match="CUDA out of memory"):
++            subgen.start_model()
++    assert subgen.model_cleanup_lock.acquire(blocking=False) is True
++    subgen.model_cleanup_lock.release()
++
++
++def test_s7_a_failed_wait_does_not_load(load, monkeypatch):
++    def boom():
++        raise RuntimeError("interrupted")
++
++    monkeypatch.setattr(subgen, "model_cleanup_lock", _Gate(on_enter=boom))
++    with pytest.raises(RuntimeError, match="interrupted"):
++        subgen.start_model()
++    assert load.seen == []
++    assert subgen.model is None

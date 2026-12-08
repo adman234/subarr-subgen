@@ -1,0 +1,736 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Mon, 7 Dec 2026 23:24:11 +1100
+Subject: [PATCH 04/18] 0016: /asr arena channel (path input, per-request
+ kwargs, vanilla base, detected language) and the path guard
+
+---
+ subgen.py                                | 143 ++++++--
+ tests/subarr_port/test_asr_arena.py      | 440 +++++++++++++++++++++++
+ tests/subarr_port/test_kwargs_layers.py  |   3 +-
+ tests/subarr_port/test_queue_contract.py |   2 +-
+ 4 files changed, 555 insertions(+), 33 deletions(-)
+ create mode 100644 tests/subarr_port/test_asr_arena.py
+
+diff --git a/subgen.py b/subgen.py
+index c0fe153..9fded32 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -422,7 +422,7 @@ task_results_lock = Lock()
+ # HASH GENERATION FOR DEDUPLICATION
+ # ============================================================================
+ 
+-def generate_audio_hash(audio_content: bytes, task: str = None, language: str = None) -> str:
++def generate_audio_hash(audio_content: bytes, task: str = None, language: str = None, kwargs: dict = None, base: str = None) -> str:
+     """
+     Generate a deterministic hash from audio content and optional parameters. 
+     
+@@ -444,6 +444,12 @@ def generate_audio_hash(audio_content: bytes, task: str = None, language: str =
+         hash_input += task.encode('utf-8')
+     if language:
+         hash_input += language.encode('utf-8')
++    # [PATCH 0016] Per-request kwargs and the base mode split the dedup hash, so two arena
++    # variants of one file never share a result. Absent values leave the hash as upstream's.
++    if kwargs:
++        hash_input += json.dumps(kwargs, sort_keys=True).encode('utf-8')
++    if base:
++        hash_input += f"base={base}".encode('utf-8')
+     
+     full_hash = hashlib.sha256(hash_input).hexdigest()
+     return full_hash[:16] # Use first 16 chars for shorter IDs in logs
+@@ -1243,14 +1249,16 @@ _STABLE_TS_KWARGS = frozenset({'regroup', 'input_sr', 'progress_callback'})
+ _SUBARR_DROPPED_KWARGS = _STABLE_TS_KWARGS | frozenset({'suppress_silence', 'denoiser', 'vad_threshold', 'min_word_dur'})
+ _subarr_warned_kwargs = set()
+ 
+-def _subarr_fw_call(base, language_code=None, kwargs_override=None):
++def _subarr_fw_call(base, language_code=None, kwargs_override=None, vanilla=False):
+     """The kwargs for model.transcribe. Later layers win: the call site's defaults, global
+-    SUBGEN_KWARGS, SUBGEN_KWARGS_LANG_<CODE> for this language, then the per-request dict."""
++    SUBGEN_KWARGS, SUBGEN_KWARGS_LANG_<CODE> for this language, then the per-request dict.
++    vanilla=True skips the global and per-language layers."""
+     call = dict(base)
+-    call.update(kwargs)
+     code = str(language_code).strip().lower() if language_code else ''
+-    if code:
+-        call.update(language_specific_kwargs.get(code) or {})
++    if not vanilla:
++        call.update(kwargs)
++        if code:
++            call.update(language_specific_kwargs.get(code) or {})
+     if isinstance(kwargs_override, dict):
+         call.update(kwargs_override)
+     for key in [k for k in call if k in _SUBARR_DROPPED_KWARGS]:
+@@ -1309,6 +1317,9 @@ def queue_status():
+         "capabilities": {
+             "curated_language_prompts": True,
+             "safe_decode_preset": True,
++            "asr_arena": True,
++            "asr_vanilla_base": True,
++            "asr_detected_language": True,
+         },
+     }
+ 
+@@ -1480,10 +1491,13 @@ async def asr(
+     language: Union[str, None] = Query(default=None),
+     video_file: Union[str, None] = Query(default=None),
+     initial_prompt: Union[str, None] = Query(default=None),
+-    audio_file: UploadFile = File(...),
++    audio_file: UploadFile = File(default=None),
+     encode: bool = Query(default=True, description="Encode audio first through ffmpeg"),
+     output: Union[str, None] = Query(default="srt", json_schema_extra={"enum": ["txt", "vtt", "srt", "tsv", "json"]}),
+     word_timestamps: bool = Query(default=False, description="Word-level timestamps"),
++    path: Union[str, None] = Query(default=None, description="Read the audio from this path instead of an upload"),
++    kwargs: Union[str, None] = Query(default=None, description="JSON object of per-request faster-whisper kwargs"),
++    base: Union[str, None] = Query(default="global", json_schema_extra={"enum": ["global", "vanilla"]}),
+ ):
+     """
+     ASR endpoint that uses audio content hash for deduplication. 
+@@ -1508,22 +1522,48 @@ async def asr(
+             else f"ASR {task.capitalize()} received"
+         )
+         
+-        # Read audio file content into memory
+-        file_content = await audio_file.read()
+-        
+-        if not file_content:
+-            await audio_file.close()
+-            return {
+-                "status": "error",
+-                "message": "Audio file is empty"
+-            }
+-        
+-        # Generate deterministic hash from audio (and optionally task/language)
+-        audio_hash = generate_audio_hash(file_content, task, language)
+-        
+-        # FIX: Use video file path if available to match TRANSCRIBE tasks
+-        if video_file:
+-            task_id = path_mapping(video_file)
++        # [PATCH 0016] Per-request kwargs. A value that is not a JSON object is an error: running
++        # without it would measure a different recipe from the one the caller asked for.
++        kwargs_override = None
++        if kwargs:
++            try:
++                kwargs_override = json.loads(kwargs)
++            except (ValueError, RecursionError):
++                kwargs_override = None
++            if not isinstance(kwargs_override, dict):
++                return {"status": "error", "message": "kwargs must be a JSON object"}
++
++        # [PATCH 0017] "vanilla" runs without the operator's tuning; anything else is "global".
++        kwargs_base = "vanilla" if (base or "").strip().lower() == "vanilla" else "global"
++
++        # [PATCH 0016] The audio comes from a path subgen can see, or from the upload.
++        file_content = None
++        audio_path = None
++        if path:
++            audio_path = path_mapping(path)
++            if not path_is_allowed(audio_path):
++                return {"status": "error", "message": "path is outside the allowed media root"}
++            if not os.path.isfile(audio_path):
++                return {"status": "error", "message": f"path not found in subgen: {audio_path}"}
++            video_file = audio_path
++            hash_basis = audio_path.encode('utf-8')
++        elif audio_file is not None:
++            file_content = await audio_file.read()
++            if not file_content:
++                return {
++                    "status": "error",
++                    "message": "Audio file is empty"
++                }
++            hash_basis = file_content
++        else:
++            return {"status": "error", "message": "provide either ?path= or an audio_file upload"}
++
++        audio_hash = generate_audio_hash(hash_basis, task, language, kwargs_override, "vanilla" if kwargs_base == "vanilla" else None)
++
++        # The file path is the task ID (it matches TRANSCRIBE tasks) only for a plain request.
++        # With per-request kwargs or a vanilla base every variant needs its own ID.
++        if video_file and not kwargs_override and kwargs_base == "global":
++            task_id = audio_path or path_mapping(video_file)
+             logging.debug(f"Using mapped video file path as task ID for ASR request: {task_id}")
+         else:
+             task_id = f"asr-{audio_hash}"
+@@ -1550,6 +1590,9 @@ async def asr(
+             'video_file': video_file,
+             'initial_prompt': initial_prompt,
+             'audio_content': file_content,
++            'audio_path': audio_path,
++            'kwargs_override': kwargs_override,
++            'kwargs_base': kwargs_base,
+             'encode': encode,
+             'output': output,
+             'word_timestamps': word_timestamps,
+@@ -1573,10 +1616,16 @@ async def asr(
+                 }
+             else:
+                 logging.info(f"ASR task {task_id} completed")
++                headers = {'Source': f'{task.capitalize()}d using {transcribe_backend} from Subgen!'}
++                # [PATCH 0018] The language Whisper detected, for callers that label results by it.
++                detected = getattr(task_result.result, "language", None)
++                if detected:
++                    headers['X-Detected-Language'] = str(detected)
++                    headers['Access-Control-Expose-Headers'] = 'X-Detected-Language'
+                 return StreamingResponse(
+                     iter([format_transcription(task_result.result, "asr_json" if output == "json" else output, task)]),
+                     media_type=_ASR_MEDIA_TYPES[output],
+-                    headers={'Source': f'{task.capitalize()}d using {transcribe_backend} from Subgen!'}
++                    headers=headers
+                 )
+         else:
+             logging.error(f"ASR task {task_id} timed out")
+@@ -1590,7 +1639,8 @@ async def asr(
+         logging.error(f"Error in ASR endpoint: {e}", exc_info=True)
+         return {"status": "error", "message": f"Error: {str(e)}"}
+     finally:
+-        await audio_file.close()
++        if audio_file is not None:
++            await audio_file.close()
+         # Clean up task_results entry after task completes
+         with task_results_lock:
+             if task_id in task_results:
+@@ -1812,31 +1862,41 @@ def asr_task_worker(task_data: dict) -> None:
+         language = task_data['language']
+         video_file = task_data.get('video_file')
+         _initial_prompt = task_data.get('initial_prompt')
+-        file_content = task_data['audio_content']
++        file_content = task_data.get('audio_content')
++        audio_path = task_data.get('audio_path')
+         encode = task_data['encode']
+         
+         start_model()
+ 
+         display_name = os.path.basename(video_file) if video_file else task_id
+ 
+-        # Detect audio start_time offset from source file (if accessible)
+-        audio_offset = get_audio_start_time(video_file) if video_file else 0.0
++        # [PATCH 0025] ffprobe only a path inside the allowed media root. The path is checked as
++        # given, because that is the path ffprobe would open.
++        audio_offset = 0.0
++        if video_file and path_is_allowed(video_file):
++            audio_offset = get_audio_start_time(video_file)
++        elif video_file:
++            logging.warning(f"ASR: video_file is outside SUBGEN_PATH_ALLOWLIST, audio start offset not read: {video_file}")
+ 
+         if transcribe_backend == 'whispercpp':
+             audio = _audio_for_whispercpp(file_content, encode)
+             result = _transcribe_whispercpp(audio, task, language or '', display_name)
+         else:
+             # [PATCH 0014] defaults, then global, per-language and per-request kwargs.
++            # [PATCH 0017] A vanilla base skips the operator's layers and the VAD_FILTER env.
++            vanilla = task_data.get('kwargs_base') == 'vanilla'
+             fw_call = _subarr_fw_call({
+                 "task": task,
+                 "language": language or None,
+                 "word_timestamps": True,
+-                "vad_filter": vad_filter,
++                "vad_filter": False if vanilla else vad_filter,
+                 "condition_on_previous_text": False,
+-            }, language)
++            }, language, task_data.get('kwargs_override'), vanilla)
+ 
+             # Prepare audio: encoded bytes → BytesIO (in-memory); raw PCM → numpy float32
+-            if encode:
++            if audio_path:
++                audio = audio_path
++            elif encode:
+                 audio = io.BytesIO(file_content)
+             else:
+                 audio = np.frombuffer(file_content, np.int16).flatten().astype(np.float32) / 32768.0
+@@ -4133,6 +4193,27 @@ def path_mapping(fullpath):
+         return fullpath.replace(path_mapping_from, path_mapping_to)
+     return fullpath
+ 
++
++# [PATCH 0025] Containment guard for endpoints that take a path. They are unauthenticated on
++# the LAN, so a path must resolve inside SUBGEN_PATH_ALLOWLIST (colon-separated, default
++# "/media"). realpath is used so a symlink inside the media root cannot point out of it.
++# An empty allowlist switches the check off.
++_subgen_path_allowlist = [
++    os.path.realpath(p.strip())
++    for p in os.environ.get("SUBGEN_PATH_ALLOWLIST", "/media").split(":")
++    if p.strip()
++]
++
++
++def path_is_allowed(fullpath):
++    if not _subgen_path_allowlist:
++        return True
++    try:
++        rp = os.path.realpath(fullpath)
++    except (OSError, ValueError, TypeError):
++        return False
++    return any(rp == root or rp.startswith(root.rstrip(os.sep) + os.sep) for root in _subgen_path_allowlist)
++
+ def is_file_stable(file_path, wait_time=2, check_intervals=3):
+     """Returns True if the file size is stable for a given number of checks."""
+     if not os.path.exists(file_path):
+diff --git a/tests/subarr_port/test_asr_arena.py b/tests/subarr_port/test_asr_arena.py
+new file mode 100644
+index 0000000..accb4c9
+--- /dev/null
++++ b/tests/subarr_port/test_asr_arena.py
+@@ -0,0 +1,440 @@
++import os, sys
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
++import subgen
++
++import hashlib
++import io
++import json
++import logging
++import pathlib
++import queue
++import subprocess
++import time
++import types
++
++import fastapi.testclient
++import pytest
++
++from language_code import LanguageCode
++
++
++BASE = {"task": "transcribe", "language": "ja", "word_timestamps": True, "vad_filter": False, "condition_on_previous_text": False}
++
++REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
++_CHILD = (
++    "import json\n"
++    "import tests.conftest\n"
++    "import subgen\n"
++    "print('RESULT ' + json.dumps(subgen._subgen_path_allowlist))\n"
++)
++
++
++def _import_with_env(extra):
++    env = {k: v for k, v in os.environ.items()
++           if not k.startswith(("SUBGEN_KWARGS", "SUBARR_SUBGEN_", "SUBGEN_PATH_ALLOWLIST"))}
++    env.update({"MONITOR": "False", "CONCURRENT_TRANSCRIPTIONS": "0", "TRANSCRIBE_FOLDERS": ""})
++    env.update(extra)
++    out = subprocess.run([sys.executable, "-c", _CHILD], cwd=REPO_ROOT, env=env,
++                         capture_output=True, encoding="utf-8", timeout=120)
++    assert out.returncode == 0, out.stderr[-2000:]
++    line = [ln for ln in out.stdout.splitlines() if ln.startswith("RESULT ")][-1]
++    return json.loads(line[len("RESULT "):])
++
++
++class _FakeModel:
++    def __init__(self, language="ja"):
++        self.calls = []
++        self.language = language
++
++    def transcribe(self, audio, **kw):
++        self.calls.append((audio, kw))
++        return [], types.SimpleNamespace(language=self.language, duration=0.0)
++
++
++class _InlineQueue:
++    """Runs an asr task in the caller's thread at put(); the real worker threads get nothing."""
++    def __init__(self):
++        self.tasks = []
++
++    def put(self, task):
++        self.tasks.append(task)
++        subgen.asr_task_worker(task)
++        return True
++
++    def get(self, block=True, timeout=None):
++        time.sleep(0.05)
++        raise queue.Empty
++
++
++@pytest.fixture
++def rig(monkeypatch, tmp_path):
++    media = tmp_path / "media"
++    media.mkdir()
++    fake = _FakeModel()
++    offsets = []
++    q = _InlineQueue()
++    monkeypatch.setattr(subgen, "model", fake)
++    monkeypatch.setattr(subgen, "start_model", lambda: None)
++    monkeypatch.setattr(subgen, "delete_model", lambda: None)
++    monkeypatch.setattr(subgen, "transcribe_backend", "faster-whisper")
++    monkeypatch.setattr(subgen, "_consume_segments_with_progress", lambda gen, info, name: [])
++    monkeypatch.setattr(subgen, "extract_words", lambda segs: [])
++    monkeypatch.setattr(subgen, "split_segments", lambda words, name="": [{"start": 0.0, "end": 1.0, "text": "hi"}])
++    monkeypatch.setattr(subgen, "get_audio_start_time", lambda p: offsets.append(p) or 0.0)
++    monkeypatch.setattr(subgen, "vad_filter", False)
++    monkeypatch.setattr(subgen, "kwargs", {})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {})
++    monkeypatch.setattr(subgen, "force_detected_language_to", LanguageCode.NONE)
++    monkeypatch.setattr(subgen, "use_path_mapping", False)
++    monkeypatch.setattr(subgen, "_subgen_path_allowlist", [os.path.realpath(str(media))])
++    monkeypatch.setattr(subgen, "task_queue", q)
++    client = fastapi.testclient.TestClient(subgen.app)
++    return types.SimpleNamespace(media=media, fake=fake, offsets=offsets, q=q, client=client)
++
++
++def _upload(rig, params=None):
++    return rig.client.post("/asr", params=params or {}, files={"audio_file": ("a.wav", b"abc")})
++
++
++# --- Guard path_is_allowed ---------------------------------------------------
++
++def test_a1_inside_allowed(monkeypatch, tmp_path):
++    media = tmp_path / "media"
++    media.mkdir()
++    monkeypatch.setattr(subgen, "_subgen_path_allowlist", [os.path.realpath(str(media))])
++    inside = media / "a.mkv"
++    inside.write_bytes(b"x")
++    assert subgen.path_is_allowed(str(inside)) is True
++    assert subgen.path_is_allowed(str(media)) is True
++    assert subgen.path_is_allowed(str(media / "sub" / "missing.mkv")) is True
++
++
++def test_a2_outside_and_prefix_sibling_refused(monkeypatch, tmp_path):
++    media = tmp_path / "media"
++    media.mkdir()
++    other = tmp_path / "other"
++    other.mkdir()
++    other_file = other / "x"
++    other_file.write_bytes(b"x")
++    monkeypatch.setattr(subgen, "_subgen_path_allowlist", [os.path.realpath(str(media))])
++    assert subgen.path_is_allowed(str(other_file)) is False
++    assert subgen.path_is_allowed(str(tmp_path / "media2" / "x")) is False
++
++
++def test_a3_traversal_refused(monkeypatch, tmp_path):
++    media = tmp_path / "media"
++    media.mkdir()
++    (tmp_path / "other").mkdir()
++    monkeypatch.setattr(subgen, "_subgen_path_allowlist", [os.path.realpath(str(media))])
++    assert subgen.path_is_allowed(str(media / ".." / "other" / "x")) is False
++
++
++def test_a4_symlink_escape_refused(monkeypatch, tmp_path):
++    media = tmp_path / "media"
++    media.mkdir()
++    outside = tmp_path / "outside"
++    outside.mkdir()
++    (outside / "x").write_bytes(b"x")
++    link = media / "link"
++    os.symlink(str(outside), str(link))
++    monkeypatch.setattr(subgen, "_subgen_path_allowlist", [os.path.realpath(str(media))])
++    assert subgen.path_is_allowed(str(link / "x")) is False
++
++
++def test_a5_empty_and_root_allowlists(monkeypatch):
++    monkeypatch.setattr(subgen, "_subgen_path_allowlist", [])
++    assert subgen.path_is_allowed("/etc/passwd") is True
++    monkeypatch.setattr(subgen, "_subgen_path_allowlist", ["/"])
++    assert subgen.path_is_allowed("/etc/passwd") is True
++
++
++def test_a6_allowlist_default():
++    assert _import_with_env({}) == [os.path.realpath("/media")]
++
++
++def test_a7_allowlist_parsed_and_stripped():
++    assert _import_with_env({"SUBGEN_PATH_ALLOWLIST": "/a: /b :"}) == [os.path.realpath("/a"), os.path.realpath("/b")]
++
++
++def test_a8_allowlist_empty_switches_off():
++    assert _import_with_env({"SUBGEN_PATH_ALLOWLIST": ""}) == []
++
++
++# --- Hash generate_audio_hash ------------------------------------------------
++
++def test_b1_upstream_value():
++    assert subgen.generate_audio_hash(b"x", "transcribe", "en") == hashlib.sha256(b"x" + b"transcribe" + b"en").hexdigest()[:16]
++
++
++def test_b2_kwargs_split_and_canonical():
++    plain = subgen.generate_audio_hash(b"x", "transcribe", "en")
++    one = subgen.generate_audio_hash(b"x", "transcribe", "en", {"a": 1, "b": 2})
++    two = subgen.generate_audio_hash(b"x", "transcribe", "en", {"b": 2, "a": 1})
++    assert one != plain
++    assert one == two
++    assert subgen.generate_audio_hash(b"x", "transcribe", "en", {}) == plain
++    assert subgen.generate_audio_hash(b"x", "transcribe", "en", None) == plain
++
++
++def test_b3_base_split():
++    plain = subgen.generate_audio_hash(b"x", "transcribe", "en")
++    with_kwargs = subgen.generate_audio_hash(b"x", "transcribe", "en", {"a": 1, "b": 2})
++    vanilla = subgen.generate_audio_hash(b"x", "transcribe", "en", None, "vanilla")
++    assert vanilla != plain
++    assert vanilla != with_kwargs
++    assert subgen.generate_audio_hash(b"x", "transcribe", "en", None, None) == plain
++
++
++# --- Helper _subarr_fw_call with vanilla -------------------------------------
++
++def test_v1_vanilla_skips_operator_layers(monkeypatch):
++    monkeypatch.setattr(subgen, "kwargs", {"beam_size": 5})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {"ja": {"patience": 2.0}})
++    result = subgen._subarr_fw_call(BASE, "ja", {"best_of": 3}, True)
++    expected = dict(BASE)
++    expected["best_of"] = 3
++    assert result == expected
++    assert "beam_size" not in result
++    assert "patience" not in result
++
++
++def test_v2_vanilla_still_drops_keys(monkeypatch):
++    monkeypatch.setattr(subgen, "kwargs", {})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {})
++    result = subgen._subarr_fw_call(BASE, "ja", {"regroup": "x", "best_of": 3}, True)
++    assert "regroup" not in result
++    assert result["best_of"] == 3
++
++
++def test_v3_three_positional_arguments(monkeypatch):
++    monkeypatch.setattr(subgen, "kwargs", {"beam_size": 5})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {"ja": {"patience": 2.0}})
++    result = subgen._subarr_fw_call(BASE, "ja", {"best_of": 3})
++    assert result["beam_size"] == 5
++    assert result["patience"] == 2.0
++    assert result["best_of"] == 3
++
++
++# --- Endpoint ----------------------------------------------------------------
++
++def test_e1_plain_upload(rig):
++    resp = _upload(rig)
++    assert resp.status_code == 200
++    assert resp.headers["content-type"].startswith("text/plain")
++    assert "hi" in resp.text
++    assert len(rig.fake.calls) == 1
++    audio, _kw = rig.fake.calls[0]
++    assert isinstance(audio, io.BytesIO)
++    task = rig.q.tasks[0]
++    assert task["audio_path"] is None
++    assert task["kwargs_override"] is None
++    assert task["kwargs_base"] == "global"
++    assert task["type"] == "asr"
++    assert task["path"].startswith("asr-")
++
++
++def test_e2_detected_language_header(rig):
++    resp = _upload(rig)
++    assert resp.headers["x-detected-language"] == "ja"
++    assert resp.headers["access-control-expose-headers"] == "X-Detected-Language"
++
++
++def test_e3_no_detected_language_header(rig):
++    rig.fake.language = ""
++    resp = _upload(rig)
++    assert resp.status_code == 200
++    assert "x-detected-language" not in resp.headers
++    assert "access-control-expose-headers" not in resp.headers
++
++
++def test_e4_request_kwargs_win(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "kwargs", {"beam_size": 5})
++    resp = _upload(rig, {"kwargs": '{"beam_size": 2}'})
++    assert resp.status_code == 200
++    assert rig.fake.calls[0][1]["beam_size"] == 2
++    assert rig.q.tasks[0]["kwargs_override"] == {"beam_size": 2}
++
++
++def test_e5_bad_kwargs_rejected(rig):
++    for value in ('{bad', '[1]', '"x"', '5', 'null'):
++        resp = _upload(rig, {"kwargs": value})
++        assert resp.status_code == 200
++        assert resp.json() == {"status": "error", "message": "kwargs must be a JSON object"}
++    assert rig.q.tasks == []
++    assert rig.fake.calls == []
++
++
++def test_e6_vanilla_base(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "kwargs", {"beam_size": 5})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {"ja": {"patience": 2.0}})
++    monkeypatch.setattr(subgen, "vad_filter", True)
++    resp = _upload(rig, {"language": "ja", "base": "vanilla", "kwargs": '{"best_of": 3}'})
++    assert resp.status_code == 200
++    assert rig.fake.calls[0][1] == {
++        "task": "transcribe",
++        "language": "ja",
++        "word_timestamps": True,
++        "vad_filter": False,
++        "condition_on_previous_text": False,
++        "best_of": 3,
++    }
++    resp = _upload(rig, {"language": "ja", "kwargs": '{"best_of": 3}'})
++    assert resp.status_code == 200
++    call = rig.fake.calls[1][1]
++    assert call["beam_size"] == 5
++    assert call["patience"] == 2.0
++    assert call["vad_filter"] is True
++    assert call["best_of"] == 3
++
++
++def test_e7_base_normalisation(rig):
++    for value, expected in (("VANILLA", "vanilla"), (" vanilla ", "vanilla"), ("weird", "global"), ("", "global")):
++        resp = _upload(rig, {"base": value})
++        assert resp.status_code == 200
++        assert rig.q.tasks[-1]["kwargs_base"] == expected
++
++
++def test_e8_path_request(rig):
++    media_file = rig.media / "a.mkv"
++    media_file.write_bytes(b"x")
++    path = str(media_file)
++    resp = rig.client.post("/asr", params={"path": path})
++    assert resp.status_code == 200
++    assert "hi" in resp.text
++    audio, _kw = rig.fake.calls[0]
++    assert isinstance(audio, str)
++    assert audio == path
++    assert rig.offsets == [path]
++    task = rig.q.tasks[0]
++    assert task["path"] == path
++    assert task["audio_path"] == path
++    assert task["audio_content"] is None
++
++
++def test_e9_path_outside_refused(rig, tmp_path):
++    other = tmp_path / "other"
++    other.mkdir()
++    outside = other / "x.mkv"
++    outside.write_bytes(b"x")
++    resp = rig.client.post("/asr", params={"path": str(outside)})
++    assert resp.json() == {"status": "error", "message": "path is outside the allowed media root"}
++    assert rig.q.tasks == []
++    assert rig.fake.calls == []
++    assert rig.offsets == []
++
++
++def test_e10_path_missing(rig):
++    missing = rig.media / "missing.mkv"
++    resp = rig.client.post("/asr", params={"path": str(missing)})
++    assert resp.json() == {"status": "error", "message": f"path not found in subgen: {missing}"}
++    assert rig.q.tasks == []
++
++
++def test_e11_no_input(rig):
++    resp = rig.client.post("/asr", params={})
++    assert resp.json() == {"status": "error", "message": "provide either ?path= or an audio_file upload"}
++    assert rig.q.tasks == []
++
++
++def test_e12_empty_upload(rig):
++    resp = rig.client.post("/asr", params={}, files={"audio_file": ("a.wav", b"")})
++    assert resp.json() == {"status": "error", "message": "Audio file is empty"}
++    assert rig.q.tasks == []
++
++
++def test_e13_variant_task_ids(rig):
++    media_file = rig.media / "a.mkv"
++    media_file.write_bytes(b"x")
++    path = str(media_file)
++    plain = rig.client.post("/asr", params={"path": path})
++    assert plain.status_code == 200
++    one = rig.client.post("/asr", params={"path": path, "kwargs": '{"a": 1}'})
++    assert one.status_code == 200
++    two = rig.client.post("/asr", params={"path": path, "kwargs": '{"a": 2}'})
++    assert two.status_code == 200
++    vanilla = rig.client.post("/asr", params={"path": path, "base": "vanilla"})
++    assert vanilla.status_code == 200
++    assert rig.q.tasks[0]["path"] == path
++    assert rig.q.tasks[1]["path"].startswith("asr-")
++    assert rig.q.tasks[2]["path"].startswith("asr-")
++    assert rig.q.tasks[3]["path"].startswith("asr-")
++    assert rig.q.tasks[1]["path"] != rig.q.tasks[2]["path"]
++    assert rig.q.tasks[3]["path"] not in (rig.q.tasks[1]["path"], rig.q.tasks[2]["path"])
++
++
++def test_e14_video_file_guard(rig, tmp_path, caplog):
++    other = tmp_path / "other"
++    other.mkdir()
++    outside = other / "x.mkv"
++    outside.write_bytes(b"x")
++    with caplog.at_level(logging.WARNING):
++        resp = _upload(rig, {"video_file": str(outside)})
++    assert resp.status_code == 200
++    assert "hi" in resp.text
++    assert rig.offsets == []
++    hits = [r for r in caplog.records if r.levelno >= logging.WARNING and "SUBGEN_PATH_ALLOWLIST" in r.getMessage()]
++    assert len(hits) == 1
++    assert str(outside) in hits[0].getMessage()
++
++    media_file = rig.media / "a.mkv"
++    media_file.write_bytes(b"x")
++    caplog.clear()
++    with caplog.at_level(logging.WARNING):
++        resp = _upload(rig, {"video_file": str(media_file)})
++    assert resp.status_code == 200
++    assert rig.offsets == [str(media_file)]
++    assert [r for r in caplog.records if r.levelno >= logging.WARNING and "SUBGEN_PATH_ALLOWLIST" in r.getMessage()] == []
++
++
++def test_e15_path_beats_upload(rig):
++    media_file = rig.media / "a.mkv"
++    media_file.write_bytes(b"x")
++    path = str(media_file)
++    resp = rig.client.post("/asr", params={"path": path}, files={"audio_file": ("a.wav", b"abc")})
++    assert resp.status_code == 200
++    audio, _kw = rig.fake.calls[0]
++    assert audio == path
++    assert rig.q.tasks[0]["audio_content"] is None
++
++
++def test_e16_path_mapping(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "use_path_mapping", True)
++    monkeypatch.setattr(subgen, "path_mapping_from", "/x")
++    monkeypatch.setattr(subgen, "path_mapping_to", str(rig.media))
++    (rig.media / "a.mkv").write_bytes(b"x")
++    resp = rig.client.post("/asr", params={"path": "/x/a.mkv"})
++    assert resp.status_code == 200
++    audio, _kw = rig.fake.calls[0]
++    assert audio == str(rig.media / "a.mkv")
++
++
++# --- /queue ------------------------------------------------------------------
++
++def test_g1_capabilities():
++    body = fastapi.testclient.TestClient(subgen.app).get("/queue").json()
++    assert body["capabilities"] == {
++        "curated_language_prompts": True,
++        "safe_decode_preset": True,
++        "asr_arena": True,
++        "asr_vanilla_base": True,
++        "asr_detected_language": True,
++    }
++
++
++# --- Reviewer additions ------------------------------------------------------
++
++def test_m1_allowlist_blank_entry_ignored():
++    assert _import_with_env({"SUBGEN_PATH_ALLOWLIST": "/a: :/b"}) == [os.path.realpath("/a"), os.path.realpath("/b")]
++
++
++def test_m2_plain_upload_hash_is_upstreams(rig):
++    assert _upload(rig).status_code == 200
++    assert rig.q.tasks[0]["path"] == "asr-" + hashlib.sha256(b"abc" + b"transcribe").hexdigest()[:16]
++
++
++def test_m3_video_file_task_id_is_mapped(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "use_path_mapping", True)
++    monkeypatch.setattr(subgen, "path_mapping_from", "/x")
++    monkeypatch.setattr(subgen, "path_mapping_to", str(rig.media))
++    assert _upload(rig, {"video_file": "/x/a.mkv"}).status_code == 200
++    assert rig.q.tasks[0]["path"] == str(rig.media / "a.mkv")
+diff --git a/tests/subarr_port/test_kwargs_layers.py b/tests/subarr_port/test_kwargs_layers.py
+index 10439a9..e63c7b1 100644
+--- a/tests/subarr_port/test_kwargs_layers.py
++++ b/tests/subarr_port/test_kwargs_layers.py
+@@ -568,4 +568,5 @@ def test_q2_worker_defaults_override_none(monkeypatch):
+ 
+ def test_g1_capabilities():
+     body = fastapi.testclient.TestClient(subgen.app).get("/queue").json()
+-    assert body["capabilities"] == {"curated_language_prompts": True, "safe_decode_preset": True}
++    assert body["capabilities"]["curated_language_prompts"] is True
++    assert body["capabilities"]["safe_decode_preset"] is True
+diff --git a/tests/subarr_port/test_queue_contract.py b/tests/subarr_port/test_queue_contract.py
+index 4ff7362..3b559a8 100644
+--- a/tests/subarr_port/test_queue_contract.py
++++ b/tests/subarr_port/test_queue_contract.py
+@@ -26,7 +26,7 @@ LANDED_TOP_LEVEL = [
+     "subarr_subgen_release_tag",
+     "capabilities",
+ ]
+-LANDED_CAPABILITIES = {"curated_language_prompts", "safe_decode_preset"}
++LANDED_CAPABILITIES = {"curated_language_prompts", "safe_decode_preset", "asr_arena", "asr_vanilla_base", "asr_detected_language"}
+ 
+ 
+ def _json_type(value):

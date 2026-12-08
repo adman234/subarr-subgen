@@ -1,0 +1,439 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Tue, 8 Dec 2026 01:14:30 +1100
+Subject: [PATCH 06/18] 0010: queue cancel (DeduplicatedQueue.remove and POST
+ /queue/cancel)
+
+---
+ subgen.py                                |  47 ++++
+ tests/subarr_port/test_queue_cancel.py   | 332 +++++++++++++++++++++++
+ tests/subarr_port/test_queue_contract.py |   2 +-
+ 3 files changed, 380 insertions(+), 1 deletion(-)
+ create mode 100644 tests/subarr_port/test_queue_cancel.py
+
+diff --git a/subgen.py b/subgen.py
+index fc28efd..04180ab 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -51,6 +51,7 @@ import ctypes
+ import ctypes.util
+ import gc
+ import hashlib
++import heapq
+ import io
+ import json
+ import logging
+@@ -600,6 +601,35 @@ class DeduplicatedQueue(queue.PriorityQueue):
+         with self._lock:
+             return [{"path": p, "type": t} for p, t in self._processing.items()]
+ 
++    def remove(self, task_id):
++        """[PATCH 0010] Cancel a task that is still waiting. True when it was taken out of the
++        queue; False when it is unknown or a worker already has it. The entry leaves the heap
++        here, so empty(), is_idle() and get() never see a cancelled task. A caller blocked on
++        the task's result_container gets the error "cancelled"."""
++        with self._lock:
++            if task_id not in self._queued:
++                return False
++            item = None
++            with self.mutex:
++                for index, entry in enumerate(self.queue):
++                    if entry[2]["path"] == task_id:
++                        item = entry[2]
++                        del self.queue[index]
++                        heapq.heapify(self.queue)
++                        self.unfinished_tasks -= 1
++                        if self.unfinished_tasks == 0:
++                            self.all_tasks_done.notify_all()
++                        break
++            if item is None:
++                return False  # a worker popped it and is about to record it as processing
++            del self._queued[task_id]
++            if self._persisted.pop(task_id, None) is not None:
++                self._save()
++        container = item.get("result_container")
++        if container is not None:
++            container.set_error("cancelled")
++        return True
++
+ # Start queue
+ task_queue = DeduplicatedQueue(persist_path=queue_file)
+ 
+@@ -1343,9 +1373,26 @@ def queue_status():
+             "asr_detected_language": True,
+             "robust_language_detection": True,
+             "detect_language_track": True,
++            "queue_cancel": True,
+         },
+     }
+ 
++# [PATCH 0010] Cancel a queued task by the path shown in GET /queue. A task a worker has taken
++# cannot be cancelled. Negative outcomes are HTTP 200 with a reason; only a missing path is 400.
++@app.post("/queue/cancel")
++def queue_cancel(path: Union[str, None] = Query(default=None)):
++    if not path or not path.strip():
++        return JSONResponse({"cancelled": False, "reason": "path is required"}, status_code=400)
++    canonical = path.strip()
++    if task_queue.remove(canonical):
++        logging.info(f"Cancelled queued task: {canonical}")
++        return {"cancelled": True, "path": canonical}
++    if task_queue.is_active(canonical):
++        reason = "already processing: a task a worker has taken cannot be cancelled (restart subgen to abort it)"
++    else:
++        reason = "not in queue"
++    return {"cancelled": False, "reason": reason, "path": canonical}
++
+ @app.post("/tautulli")
+ def receive_tautulli_webhook(
+         source: Union[str, None] = Header(None),
+diff --git a/tests/subarr_port/test_queue_cancel.py b/tests/subarr_port/test_queue_cancel.py
+new file mode 100644
+index 0000000..0095b08
+--- /dev/null
++++ b/tests/subarr_port/test_queue_cancel.py
+@@ -0,0 +1,332 @@
++import os, sys
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
++import subgen
++
++import json
++import logging
++import queue
++import time
++import types
++
++import fastapi.testclient
++import pytest
++
++from language_code import LanguageCode
++
++
++PROCESSING_REASON = "already processing: a task a worker has taken cannot be cancelled (restart subgen to abort it)"
++
++
++def _task(path, task_type=None, **extra):
++    item = {"path": path, "transcribe_or_translate": "transcribe", "force_language": None}
++    if task_type is not None:
++        item["type"] = task_type
++    item.update(extra)
++    return item
++
++
++def _take(q):
++    """What a worker does: the real DeduplicatedQueue.get(), without waiting."""
++    return subgen.DeduplicatedQueue.get(q, block=False)
++
++
++def _pop_untracked(q):
++    """The moment inside get() after the heap pop and before the task is recorded as processing."""
++    return queue.PriorityQueue.get(q, block=False)
++
++
++class _ParkedQueue(subgen.DeduplicatedQueue):
++    """The module's real worker threads get nothing from it; tests take tasks with _take()."""
++    def get(self, block=True, timeout=None):
++        time.sleep(0.05)
++        raise queue.Empty
++
++
++class _CancellingQueue(_ParkedQueue):
++    """Cancels every task as soon as it is queued."""
++    def put(self, item, block=True, timeout=None):
++        accepted = super().put(item, block, timeout)
++        self.remove(item["path"])
++        return accepted
++
++
++@pytest.fixture
++def rig(monkeypatch):
++    q = _ParkedQueue()
++    monkeypatch.setattr(subgen, "task_queue", q)
++    return types.SimpleNamespace(q=q, client=fastapi.testclient.TestClient(subgen.app))
++
++
++def test_q1_remove_clears_every_view():
++    q = subgen.DeduplicatedQueue()
++    q.put(_task("/m/a.mkv"))
++    assert q.remove("/m/a.mkv") is True
++    assert q.get_queued_rows() == []
++    assert q.is_active("/m/a.mkv") is False
++    assert q.is_idle() is True
++    assert q.empty() is True
++    assert q.qsize() == 0
++    assert q.unfinished_tasks == 0
++
++
++def test_q2_remove_unknown_path():
++    q = subgen.DeduplicatedQueue()
++    q.put(_task("/m/a.mkv"))
++    assert q.remove("/m/b.mkv") is False
++    assert q.get_queued_rows() == [{"path": "/m/a.mkv", "type": "transcribe"}]
++    assert q.qsize() == 1
++    empty = subgen.DeduplicatedQueue()
++    assert empty.remove("/m/a.mkv") is False
++
++
++def test_q3_taken_task_cannot_be_removed():
++    q = subgen.DeduplicatedQueue()
++    q.put(_task("/m/a.mkv"))
++    item = _take(q)
++    assert q.remove("/m/a.mkv") is False
++    assert q.get_processing_rows() == [{"path": "/m/a.mkv", "type": "transcribe"}]
++    q.mark_done(item)
++    assert q.is_idle() is True
++
++
++def test_q4_remaining_tasks_keep_order():
++    q = subgen.DeduplicatedQueue()
++    for path in ("/m/a.mkv", "/m/b.mkv", "/m/c.mkv"):
++        q.put(_task(path))
++    assert q.remove("/m/b.mkv") is True
++    taken = [_take(q)["path"], _take(q)["path"]]
++    assert taken == ["/m/a.mkv", "/m/c.mkv"]
++    with pytest.raises(queue.Empty):
++        _take(q)
++
++
++def test_q5_priority_order_after_remove():
++    q = subgen.DeduplicatedQueue()
++    q.put(_task("/m/t1.mkv", "transcribe"))
++    q.put(_task("asr-1", "asr"))
++    q.put(_task("/m/d1.mkv", "detect_language"))
++    q.put(_task("/m/t2.mkv", "transcribe"))
++    assert q.remove("asr-1") is True
++    taken = [_take(q)["path"] for _ in range(3)]
++    assert taken == ["/m/d1.mkv", "/m/t1.mkv", "/m/t2.mkv"]
++
++
++def test_q6_requeue_after_remove():
++    q = subgen.DeduplicatedQueue()
++    assert q.put(_task("/m/a.mkv")) is True
++    assert q.remove("/m/a.mkv") is True
++    assert q.remove("/m/a.mkv") is False
++    assert q.put(_task("/m/a.mkv")) is True
++    assert q.get_queued_rows() == [{"path": "/m/a.mkv", "type": "transcribe"}]
++
++
++def test_q7_persisted_file_drops_removed(tmp_path):
++    persist = tmp_path / "queue.json"
++    q = subgen.DeduplicatedQueue(persist_path=str(persist))
++    q.put(_task("/m/a.mkv"))
++    q.put(_task("/m/b.mkv"))
++    q.put(_task("asr-1", "asr", audio_content=b"x"))
++
++    def stored_paths():
++        with open(persist, encoding="utf-8") as f:
++            return [record["path"] for record in json.load(f)]
++
++    assert stored_paths() == ["/m/a.mkv", "/m/b.mkv"]
++    assert q.remove("/m/a.mkv") is True
++    assert stored_paths() == ["/m/b.mkv"]
++    assert q.remove("asr-1") is True
++    assert stored_paths() == ["/m/b.mkv"]
++
++
++def test_q8_no_persist_file_without_path(monkeypatch, tmp_path):
++    monkeypatch.chdir(tmp_path)
++    q = subgen.DeduplicatedQueue()
++    q.put(_task("/m/a.mkv"))
++    assert q.remove("/m/a.mkv") is True
++    assert list(tmp_path.iterdir()) == []
++
++
++def test_q9_cancelled_container_is_released():
++    q = subgen.DeduplicatedQueue()
++    container = subgen.TaskResult()
++    q.put(_task("asr-1", "asr", result_container=container))
++    assert q.remove("asr-1") is True
++    assert container.done.is_set()
++    assert container.error == "cancelled"
++    assert container.result is None
++
++
++def test_q10_popped_but_untracked_is_not_removable():
++    q = subgen.DeduplicatedQueue()
++    q.put(_task("/m/a.mkv"))
++    _pop_untracked(q)
++    assert q.remove("/m/a.mkv") is False
++    assert q.is_active("/m/a.mkv") is True
++    assert q.unfinished_tasks == 1
++
++    q2 = subgen.DeduplicatedQueue()
++    container = subgen.TaskResult()
++    q2.put(_task("asr-1", "asr", result_container=container))
++    _pop_untracked(q2)
++    assert q2.remove("asr-1") is False
++    assert container.done.is_set() is False
++
++
++def test_q11_unfinished_count_after_remove_and_take():
++    q = subgen.DeduplicatedQueue()
++    q.put(_task("/m/a.mkv"))
++    q.put(_task("/m/b.mkv"))
++    assert q.remove("/m/a.mkv") is True
++    item = _take(q)
++    q.task_done()
++    q.mark_done(item)
++    assert q.unfinished_tasks == 0
++    assert q.is_idle() is True
++
++
++def test_q12_removing_other_keeps_processing_state():
++    q = subgen.DeduplicatedQueue()
++    q.put(_task("/m/a.mkv"))
++    q.put(_task("/m/b.mkv"))
++    item = _take(q)
++    assert item["path"] == "/m/a.mkv"
++    assert q.remove("/m/b.mkv") is True
++    assert q.is_idle() is False
++    q.mark_done(item)
++    assert q.is_idle() is True
++    assert q.empty() is True
++
++
++def test_q13_heap_is_rebuilt_after_removing_the_first_entry():
++    q = subgen.DeduplicatedQueue()
++    q.put(_task("/m/d1.mkv", "detect_language"))
++    q.put(_task("/m/t1.mkv", "transcribe"))
++    q.put(_task("asr-1", "asr"))
++    q.put(_task("/m/t2.mkv", "transcribe"))
++    q.put(_task("/m/t3.mkv", "transcribe"))
++    q.put(_task("asr-2", "asr"))
++    assert q.remove("/m/d1.mkv") is True
++    taken = [_take(q)["path"] for _ in range(5)]
++    assert taken == ["asr-1", "asr-2", "/m/t1.mkv", "/m/t2.mkv", "/m/t3.mkv"]
++
++
++def test_q14_join_waiters_are_woken_when_the_last_task_is_removed():
++    q = subgen.DeduplicatedQueue()
++    q.put(_task("/m/a.mkv"))
++    q.put(_task("/m/b.mkv"))
++    woken = []
++    q.all_tasks_done.notify_all = lambda: woken.append(q.unfinished_tasks)
++    assert q.remove("/m/a.mkv") is True
++    assert woken == []
++    assert q.remove("/m/b.mkv") is True
++    assert woken == [0]
++
++
++def test_e1_cancel_queued_task(rig, caplog):
++    caplog.set_level(logging.INFO)
++    rig.q.put(_task("/m/a.mkv"))
++    resp = rig.client.post("/queue/cancel", params={"path": "/m/a.mkv"})
++    assert resp.status_code == 200
++    assert resp.json() == {"cancelled": True, "path": "/m/a.mkv"}
++    body = rig.client.get("/queue").json()
++    assert body["queued"] == []
++    assert body["queued_count"] == 0
++    assert body["idle"] is True
++    records = [r for r in caplog.records if r.getMessage() == "Cancelled queued task: /m/a.mkv"]
++    assert len(records) == 1
++    assert records[0].levelno == logging.INFO
++
++
++def test_e2_path_is_required(rig):
++    rig.q.put(_task("/m/a.mkv"))
++    expected = {"cancelled": False, "reason": "path is required"}
++    for kwargs in ({}, {"params": {"path": ""}}, {"params": {"path": "   "}}):
++        resp = rig.client.post("/queue/cancel", **kwargs)
++        assert resp.status_code == 400
++        assert resp.json() == expected
++    assert [row["path"] for row in rig.client.get("/queue").json()["queued"]] == ["/m/a.mkv"]
++
++
++def test_e3_processing_task_not_cancelled(rig):
++    rig.q.put(_task("/m/a.mkv"))
++    _take(rig.q)
++    resp = rig.client.post("/queue/cancel", params={"path": "/m/a.mkv"})
++    assert resp.status_code == 200
++    assert resp.json() == {"cancelled": False, "reason": PROCESSING_REASON, "path": "/m/a.mkv"}
++    assert [row["path"] for row in rig.client.get("/queue").json()["processing"]] == ["/m/a.mkv"]
++
++
++def test_e4_not_in_queue(rig):
++    resp = rig.client.post("/queue/cancel", params={"path": "/m/a.mkv"})
++    assert resp.status_code == 200
++    assert resp.json() == {"cancelled": False, "reason": "not in queue", "path": "/m/a.mkv"}
++
++
++def test_e5_path_is_stripped(rig):
++    rig.q.put(_task("/m/a.mkv"))
++    resp = rig.client.post("/queue/cancel", params={"path": " /m/a.mkv "})
++    assert resp.status_code == 200
++    assert resp.json() == {"cancelled": True, "path": "/m/a.mkv"}
++
++
++def test_e6_cancel_twice(rig):
++    rig.q.put(_task("/m/a.mkv"))
++    first = rig.client.post("/queue/cancel", params={"path": "/m/a.mkv"})
++    assert first.json() == {"cancelled": True, "path": "/m/a.mkv"}
++    second = rig.client.post("/queue/cancel", params={"path": "/m/a.mkv"})
++    assert second.status_code == 200
++    assert second.json() == {"cancelled": False, "reason": "not in queue", "path": "/m/a.mkv"}
++
++
++def test_e7_requeue_after_cancel(rig):
++    rig.q.put(_task("/m/a.mkv"))
++    assert rig.client.post("/queue/cancel", params={"path": "/m/a.mkv"}).json() == {
++        "cancelled": True,
++        "path": "/m/a.mkv",
++    }
++    assert rig.q.put(_task("/m/a.mkv")) is True
++    assert [row["path"] for row in rig.client.get("/queue").json()["queued"]] == ["/m/a.mkv"]
++
++
++def test_e8_popped_but_untracked_reports_processing(rig):
++    rig.q.put(_task("/m/a.mkv"))
++    _pop_untracked(rig.q)
++    resp = rig.client.post("/queue/cancel", params={"path": "/m/a.mkv"})
++    assert resp.status_code == 200
++    assert resp.json() == {"cancelled": False, "reason": PROCESSING_REASON, "path": "/m/a.mkv"}
++    assert rig.q.is_active("/m/a.mkv") is True
++
++
++def test_e9_upload_cancelled_answers_at_once(monkeypatch):
++    monkeypatch.setattr(subgen, "task_queue", _CancellingQueue())
++    monkeypatch.setattr(subgen, "force_detected_language_to", LanguageCode.NONE)
++    client = fastapi.testclient.TestClient(subgen.app)
++    resp = client.post("/asr", files={"audio_file": ("a.wav", b"abc")})
++    assert resp.status_code == 200
++    body = resp.json()
++    assert body["status"] == "error"
++    assert body["message"] == "ASR processing failed: cancelled"
++    assert body["task_id"].startswith("asr-")
++    assert body["task_id"] not in subgen.task_results
++
++
++def test_e10_cancel_releases_named_container(rig):
++    container = subgen.TaskResult()
++    rig.q.put(_task("asr-abc", "asr", audio_content=b"x", result_container=container))
++    resp = rig.client.post("/queue/cancel", params={"path": "asr-abc"})
++    assert resp.status_code == 200
++    assert resp.json() == {"cancelled": True, "path": "asr-abc"}
++    assert container.error == "cancelled"
++
++
++def test_e11_path_is_exact(rig):
++    rig.q.put(_task("/m/a.mkv"))
++    for bad_path in ("/m/A.mkv", "/m/a.mkv/"):
++        resp = rig.client.post("/queue/cancel", params={"path": bad_path})
++        assert resp.status_code == 200
++        assert resp.json() == {"cancelled": False, "reason": "not in queue", "path": bad_path}
++    assert [row["path"] for row in rig.client.get("/queue").json()["queued"]] == ["/m/a.mkv"]
++
++
++def test_g1_capability_queue_cancel(rig):
++    assert rig.client.get("/queue").json()["capabilities"]["queue_cancel"] is True
+diff --git a/tests/subarr_port/test_queue_contract.py b/tests/subarr_port/test_queue_contract.py
+index 7fd30ac..5c38cc4 100644
+--- a/tests/subarr_port/test_queue_contract.py
++++ b/tests/subarr_port/test_queue_contract.py
+@@ -26,7 +26,7 @@ LANDED_TOP_LEVEL = [
+     "subarr_subgen_release_tag",
+     "capabilities",
+ ]
+-LANDED_CAPABILITIES = {"curated_language_prompts", "safe_decode_preset", "asr_arena", "asr_vanilla_base", "asr_detected_language", "robust_language_detection", "detect_language_track"}
++LANDED_CAPABILITIES = {"curated_language_prompts", "safe_decode_preset", "asr_arena", "asr_vanilla_base", "asr_detected_language", "robust_language_detection", "detect_language_track", "queue_cancel"}
+ 
+ 
+ def _json_type(value):

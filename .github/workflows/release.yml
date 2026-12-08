@@ -114,12 +114,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: free disk space (torch cu128 + CUDA 12.8 base need headroom)
+      - name: free disk space (the CUDA base image needs headroom)
         run: |
-          # The default GH runner (~14 GB free) can't hold the cudnn-runtime
-          # base + torch cu128's nvidia-* CUDA wheels (cuBLAS/cuFFT/cuDNN are
-          # hundreds of MB each). Reclaim the preinstalled SDKs we never use
-          # (~25 GB) so the docker build has room. (#163)
+          # Added when the image carried torch and the default GH runner
+          # (~14 GB free) could not hold it (#163). The image no longer ships
+          # torch and is about 9.5 GB, but nobody has measured the build
+          # without this step, so it stays. Reclaims the preinstalled SDKs we
+          # never use (~25 GB) so the docker build has room.
           df -h /
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
                       /opt/hostedtoolcache/CodeQL /usr/local/.ghcup \
@@ -160,7 +161,7 @@ jobs:
             ${{ steps.version.outputs.image_full }}
             ${{ steps.version.outputs.image_upstream }}
             ${{ steps.version.outputs.image_latest }}
-          # [#63] Persistent layer cache in GHCR, so an unchanged torch layer is
+          # [#63] Persistent layer cache in GHCR, so an unchanged layer is
           # REUSED byte-for-byte and users do not re-download it. Registry, not
           # type=gha: the GHA cache caps at 10 GB and evicts after 7 idle days,
           # which a 7.3 GB image between infrequent releases would hit.
