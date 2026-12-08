@@ -24,8 +24,9 @@
 # and av did not move. 24 pins left with torch and stable-ts (the nvidia-*
 # wheels, triton, networkx, Jinja2, MarkupSafe, setuptools, the cuda-* helpers
 # and stable-ts-whisperless); opentelemetry-api came in.
-# ⚠ A local candidate is weaker provenance than a published image. Regenerate
-# from the published image once the release that carries this file is out.
+# Confirmed against the published image on 2026-12-09:
+# `scripts/gen-constraints.sh ghcr.io/coaxk/subarr-subgen:2026.12.4-r1`
+# (digest sha256:765d5f6b) printed these same 44 pins, no line different.
 #
 # Regenerate deliberately, against a published image you have verified:
 #     bash scripts/gen-constraints.sh <image-ref> > docker/constraints.txt
