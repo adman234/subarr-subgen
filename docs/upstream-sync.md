@@ -34,6 +34,34 @@ Three outcomes:
 The blocking-issue path uses a sticky title pattern so we don't accumulate
 duplicate issues — it gets updated week-over-week with the latest state.
 
+## The weekly version listing
+
+The same run lists every upstream version past our base and what it holds
+(`scripts/upstream_versions.py`). A version is a change of the
+`subgen_version` line in `subgen.py` on upstream's main line; for each one the
+listing gives the commits and the files with their line counts, and at the top
+the date of the newest upstream commit.
+
+- **Where it goes**: the run summary, every run. When at least one version is
+  past the base it is also posted to the sticky issue labelled
+  `upstream-versions` ("Upstream versions past our base"): created when none is
+  open, commented on when one is. Close the issue after a port; the next
+  version opens a fresh one.
+- **The base** is `scripts/upstream.port-base` when that file exists, else
+  `scripts/upstream.pin`. `upstream.port-base` holds the upstream commit a port
+  IN PROGRESS is built on, so the listing shows what is new past the port
+  and not the whole distance from the old pin. Update it when the port branch
+  is rebased. Delete it in the commit that moves the pin.
+- **What it is for**: deciding WHEN to port. The rule (2026-12-08): start a
+  new port only when a version holds something we need (a security fix, or a
+  bug that affects subarr) or upstream has been quiet for about two weeks,
+  never once per version.
+- **When it breaks**: the listing never stops the drift reports, and the run
+  goes red in its last step. A base that upstream's history does not hold
+  (a force-push, or a wrong sha in the base file) is such a failure.
+- **By hand**: `git clone https://github.com/McCloudS/subgen.git /tmp/up &&
+  python scripts/upstream_versions.py /tmp/up "$(cat scripts/upstream.port-base)"`.
+
 ## Routine bump (clean apply)
 
 1. The bot opens an issue: `Upstream bump available: <short-sha>`

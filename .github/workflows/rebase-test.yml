@@ -33,6 +33,15 @@
 # and updates the one open issue in place rather than opening a duplicate
 # every run. Close the issue once acted on; the next occurrence opens fresh.
 #
+# Every run also LISTS the upstream versions past our base (scripts/
+# upstream_versions.py): upstream publishes no tags and no releases, a version
+# is a change of the subgen_version line on main. The list goes to the run
+# summary, and to the sticky issue labelled upstream-versions when at least one
+# version is past the base. The base is scripts/upstream.port-base when that
+# file exists (the upstream commit a port in progress is built on), else the
+# pin. It reports, it never gates the drift steps: a failure of the listing
+# turns the run red in the LAST step, after every drift report has been made.
+#
 # Runs Mondays 06:00 UTC. Also runnable manually.
 
 name: rebase-test
@@ -63,13 +72,30 @@ jobs:
       - name: clone upstream main
         run: |
           rm -rf upstream/
-          git clone --depth 1 https://github.com/McCloudS/subgen.git upstream
+          # A FULL clone, not --depth 1: the version listing walks the history
+          # from our base to HEAD, and a shallow clone does not hold the base.
+          git clone https://github.com/McCloudS/subgen.git upstream
           cd upstream
           echo "UPSTREAM_HEAD=$(git rev-parse HEAD)" >> $GITHUB_ENV
           echo "UPSTREAM_HEAD_SHORT=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
 
       - name: read pinned SHA
         run: echo "PINNED_SHA=$(cat scripts/upstream.pin)" >> $GITHUB_ENV
+
+      # Before the patches are applied: the listing reads upstream's commits
+      # and must see the tree as it was cloned.
+      - name: list upstream versions past our base
+        id: versions
+        continue-on-error: true
+        run: |
+          if [ -s scripts/upstream.port-base ]; then
+            base="$(tr -d '[:space:]' < scripts/upstream.port-base)"
+          else
+            base="${PINNED_SHA}"
+          fi
+          echo "listing versions past ${base}"
+          python scripts/upstream_versions.py upstream "$base"             --github-output "$GITHUB_OUTPUT" > "$RUNNER_TEMP/upstream-versions.md"
+          cat "$RUNNER_TEMP/upstream-versions.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: check stable-ts still present on main (subarr#171 trigger)
         id: stablets
@@ -151,6 +177,21 @@ jobs:
       - name: report — no drift
         if: steps.apply.outcome == 'success' && steps.validate.outcome == 'success' && env.UPSTREAM_HEAD == env.PINNED_SHA
         run: echo "no drift — upstream HEAD == our pin."
+
+      - name: report — upstream versions past our base
+        if: steps.versions.outcome == 'success' && steps.versions.outputs.versions != '0'
+        run: |
+          bash scripts/sticky-issue.sh             "${{ github.repository }}"             upstream-versions             "Upstream versions past our base"             "$RUNNER_TEMP/upstream-versions.md"             "upstream-versions"             "$(cat "$RUNNER_TEMP/upstream-versions.md")
+
+          As of $(date -u +%Y-%m-%dT%H:%MZ). ${RUN_URL}"
+
+      # LAST, so a broken listing cannot stop a drift report above, and cannot
+      # pass unseen either.
+      - name: fail the run when the version listing failed
+        if: steps.versions.outcome == 'failure'
+        run: |
+          echo "::error::scripts/upstream_versions.py failed; see the 'list upstream versions past our base' step."
+          exit 1
 
   # Informational early-warning: test-apply the patch stack against the
   # UNMERGED refactor/drop-stable-ts branch to preview the migration bill
