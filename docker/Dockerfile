@@ -43,7 +43,7 @@ FROM nvidia/cuda:12.9.1-cudnn-runtime-ubuntu22.04
 # later layer so refreshing security patches never rebuilds torch.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    apt-get update && apt-get install -y --no-install-recommends \
+    apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
         ffmpeg python3 python3-pip curl gosu tzdata
 
 # Torch — 4 GB and rarely changes. PINNED: an unpinned `-U` moved torch silently
@@ -103,7 +103,7 @@ assert v.startswith('2.13.0+cu129'), v; \
 assert a.startswith('2.11.0+cu129'), a; \
 assert st == '84.2.1', st"
 
-# Security upgrade — its own layer, AFTER the heavy ones. `apt-get upgrade`
+# Security upgrade — its own layer, AFTER the heavy ones. `apt-get -o Acquire::Retries=5 upgrade`
 # pulls base-image security patches (the cuda:12.8 base shipped gnupg
 # 2.2.27-3ubuntu2.1, flagged HIGH by trivy as CVE-2025-68973). With a
 # persistent build cache this RUN would otherwise be a cache hit for days and
@@ -114,7 +114,7 @@ ARG APT_REFRESH=0
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     echo "apt-refresh=${APT_REFRESH}" \
-    && apt-get update && apt-get upgrade -y \
+    && apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 upgrade -y \
     && apt-get purge -y --auto-remove python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
