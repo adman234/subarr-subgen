@@ -1,0 +1,5 @@
+# Python packages the fork layer adds to upstream's image (fork/Dockerfile).
+# Installed with --no-deps: onnx-asr's dependencies (numpy, onnxruntime,
+# huggingface_hub, typing_extensions) are already pinned in upstream's
+# docker/constraints.txt, and the image build imports them all to prove it.
+onnx-asr==0.12.0

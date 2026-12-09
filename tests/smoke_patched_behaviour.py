@@ -1,6 +1,6 @@
 """Runtime smokes for our patched transcribe_existing / SKIP_STARTUP_SCAN behaviour.
 
-Run INSIDE the built image (the patched tree needs torch, faster_whisper, av...):
+Run INSIDE the built image (the patched tree needs faster_whisper, av...):
 
     docker run --rm -v "$PWD/upstream:/work:ro" -v "$PWD/tests:/smoke:ro"       -w /work -e PYTHONPATH=/work --entrypoint python3       ghcr.io/coaxk/subarr-subgen:<tag> /smoke/smoke_patched_behaviour.py
 
@@ -15,6 +15,7 @@ SKIP_STARTUP_SCAN inside transcribe_existing(), which /batch also calls, so
 upstream semantics would silently no-op every transcription subarr requests.
 If a future port drops 0033, that check fails.
 """
+
 import asyncio
 import os
 import sys
@@ -28,9 +29,12 @@ FAILS = []
 
 
 def check(name, cond, detail=""):
-    print(f"{'PASS' if cond else '*** FAIL ***'}  {name}{('  -> ' + detail) if detail else ''}")
+    print(
+        f"{'PASS' if cond else '*** FAIL ***'}  {name}{('  -> ' + detail) if detail else ''}"
+    )
     if not cond:
         FAILS.append(name)
+
 
 def _tree():
     """root/a.mkv, root/b.mkv, root/keep/c.mkv, root/skipme/.subgen_skip + d.mkv"""
@@ -81,8 +85,15 @@ check(
 )
 
 # --- 2. our reverse-sort still works ---
-fwd, _ = run(root)
+# Since the 2026.12 port only a scan that is GIVEN a `reverse` value sorts (a
+# /batch scan always is); the startup scan passes none and keeps os.walk order.
+fwd, _ = run(root, reverse=False)
 rev, _ = run(root, reverse=True)
+check(
+    "reverse=False walks in path order",
+    fwd == sorted(fwd) and len(fwd) == 3,
+    f"fwd={[os.path.basename(p) for p in fwd]}",
+)
 check(
     "reverse=True inverts order",
     rev == list(reversed(fwd)),
@@ -122,8 +133,13 @@ check(
 
 
 def boot(skip_flag):
-    """Run lifespan startup with a fake Thread and report whether a scan spawned."""
-    spawned = []
+    """Run lifespan startup with a fake Thread, run what it started, and report
+    the thread targets and the folders the startup scan was called with.
+
+    Since the 2026.12 port the startup thread is always started (it restores the
+    saved queue first) and SKIP_STARTUP_SCAN is read inside it, so the artefact
+    is whether transcribe_existing was CALLED, not whether a thread exists."""
+    spawned, scanned = [], []
 
     class FakeThread:
         def __init__(self, *a, **kw):
@@ -138,7 +154,11 @@ def boot(skip_flag):
     orig_thread = subgen.threading.Thread
     orig_flag = subgen.skip_startup_scan
     orig_folders = subgen.transcribe_folders
+    orig_scan = subgen.transcribe_existing
+    orig_restore = subgen.restore_queue
     subgen.threading.Thread = FakeThread
+    subgen.transcribe_existing = lambda folders, *a, **kw: scanned.append(folders)
+    subgen.restore_queue = lambda *a, **kw: 0
     subgen.skip_startup_scan = skip_flag
     subgen.transcribe_folders = "/tmp"
 
@@ -148,25 +168,29 @@ def boot(skip_flag):
 
     try:
         asyncio.run(drive())
+        for target in spawned:
+            target()
     finally:
         subgen.threading.Thread = orig_thread
+        subgen.transcribe_existing = orig_scan
+        subgen.restore_queue = orig_restore
         subgen.skip_startup_scan = orig_flag
         subgen.transcribe_folders = orig_folders
-    return spawned
+    return spawned, scanned
 
 
-off = boot(False)
+off, off_scanned = boot(False)
 check(
-    "SKIP_STARTUP_SCAN unset -> boot scan thread IS started",
-    len(off) == 1 and getattr(off[0], "__name__", "") == "transcribe_existing",
-    f"spawned={[getattr(t, '__name__', t) for t in off]}",
+    "SKIP_STARTUP_SCAN unset -> the startup scan IS run",
+    len(off) == 1 and off_scanned == ["/tmp"],
+    f"spawned={[getattr(t, '__name__', t) for t in off]} scanned={off_scanned}",
 )
 
-on = boot(True)
+on, on_scanned = boot(True)
 check(
-    "SKIP_STARTUP_SCAN=1 -> boot scan thread is NOT started",
-    len(on) == 0,
-    f"spawned={[getattr(t, '__name__', t) for t in on]}",
+    "SKIP_STARTUP_SCAN=1 -> the startup scan is NOT run",
+    len(on) == 1 and on_scanned == [],
+    f"spawned={[getattr(t, '__name__', t) for t in on]} scanned={on_scanned}",
 )
 
 
@@ -183,7 +207,10 @@ check(
 
 check(
     "#458 PyAV decoder spellings are denied (the silent-no-op case)",
-    all(subgen.is_image_subtitle_codec(n) for n in ("pgssub", "dvdsub", "dvbsub", "xsub")),
+    all(
+        subgen.is_image_subtitle_codec(n)
+        for n in ("pgssub", "dvdsub", "dvbsub", "xsub")
+    ),
     "these are what PyAV reports, not the ffprobe names",
 )
 check(
@@ -197,8 +224,20 @@ check(
     "#458 text codecs survive, including the long tail and both srt spellings",
     not any(
         subgen.is_image_subtitle_codec(n)
-        for n in ("subrip", "srt", "ass", "ssa", "mov_text", "microdvd",
-                  "subviewer", "stl", "jacosub", "sami", "mpl2", "cc_dec")
+        for n in (
+            "subrip",
+            "srt",
+            "ass",
+            "ssa",
+            "mov_text",
+            "microdvd",
+            "subviewer",
+            "stl",
+            "jacosub",
+            "sami",
+            "mpl2",
+            "cc_dec",
+        )
     ),
 )
 check(
@@ -256,7 +295,7 @@ check(
 # skipped. To the user that is "the button does nothing", with no error.
 # ---------------------------------------------------------------------------
 
-import inspect as _inspect
+import inspect as _inspect  # noqa: E402
 
 _chain = {
     "should_skip_file": subgen.should_skip_file,
@@ -279,12 +318,14 @@ check(
         subgen.LanguageCode.from_string("en"),
         audio_langs=[subgen.LanguageCode.from_string("en")],
         bypass_skip=True,
-    ) is False,
+    )
+    is False,
 )
 
 check(
     "#458/0039 default is False so existing callers are unchanged",
-    _inspect.signature(subgen.should_skip_file).parameters["bypass_skip"].default is False,
+    _inspect.signature(subgen.should_skip_file).parameters["bypass_skip"].default
+    is False,
 )
 
 
@@ -297,8 +338,13 @@ check(
 # depend on it), and the helper never raises, with or without a GPU.
 # ---------------------------------------------------------------------------
 
+import faster_whisper as _fw  # noqa: E402  (the real one: start_model imports it by name)
+
 _released = []
-_orig_loader = subgen.stable_whisper.load_faster_whisper
+_orig_loader = _fw.WhisperModel
+_orig_backend = subgen.transcribe_backend
+_orig_preload = subgen._preload_cuda_libraries
+_orig_on_disk = subgen._model_on_disk
 _orig_release = subgen.release_cuda_pool_after_failed_load
 _orig_model = subgen.model
 
@@ -307,7 +353,10 @@ def _oom_loader(*a, **kw):
     raise RuntimeError("CUDA failed with error out of memory")
 
 
-subgen.stable_whisper.load_faster_whisper = _oom_loader
+_fw.WhisperModel = _oom_loader
+subgen.transcribe_backend = "faster-whisper"
+subgen._preload_cuda_libraries = lambda: None
+subgen._model_on_disk = lambda: True  # no download branch, no network
 subgen.release_cuda_pool_after_failed_load = lambda *a, **kw: _released.append(1)
 subgen.model = None
 _raised = None
@@ -316,7 +365,12 @@ try:
 except RuntimeError as e:
     _raised = e
 finally:
-    subgen.stable_whisper.load_faster_whisper = _orig_loader
+    _load_state = subgen._model_load_snapshot()
+    _fw.WhisperModel = _orig_loader
+    subgen.transcribe_backend = _orig_backend
+    subgen._preload_cuda_libraries = _orig_preload
+    subgen._model_on_disk = _orig_on_disk
+    subgen._set_model_load_state("idle")
     subgen.release_cuda_pool_after_failed_load = _orig_release
     subgen.model = _orig_model
 
@@ -324,6 +378,12 @@ check(
     "#77/0058 start_model re-raises the load error",
     _raised is not None and "out of memory" in str(_raised),
     f"raised={_raised!r}",
+)
+check(
+    "0002 a failed load reads failed in /queue model_load, with the error text",
+    _load_state.get("state") == "failed"
+    and "out of memory" in str(_load_state.get("error")),
+    f"model_load={_load_state!r}",
 )
 check(
     "#77/0058 start_model releases the pool exactly once on a failed load",

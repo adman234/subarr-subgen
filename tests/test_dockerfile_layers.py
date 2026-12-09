@@ -1,5 +1,9 @@
 """#63: every image update re-downloaded ~4.4 GB, even for a one-line patch.
 
+Since 2026-12-08 the image ships without torch (upstream 2026.12.4 dropped
+stable-ts), so the 4 GB layer below is history. The layer order rule stays, and
+the torch pins became a guard that torch does not come back.
+
 Measured on GHCR: r8 -> r9 and r9 -> r10 each shared the CUDA base layers but
 shipped a NEW 4.0 GB torch layer and a new 252 MB apt layer. Two causes:
 
@@ -53,92 +57,130 @@ def _index(pred) -> int:
     raise AssertionError("instruction not found")
 
 
-def _torch_run() -> int:
-    return _index(lambda s: s.startswith("RUN") and "torch" in s and "pip install" in s)
-
-
-def test_torch_is_pinned_to_an_exact_version():
-    ins = _instructions()[_torch_run()]
-    assert re.search(r"\btorch==\d+\.\d+\.\d+", ins), ins
-    assert re.search(r"\btorchaudio==\d+\.\d+\.\d+", ins), ins
-    assert " -U " not in f" {ins} ", (
-        "an unpinned upgrade can move torch and rebuild the 4 GB layer"
+def _requirements_run() -> int:
+    return _index(
+        lambda s: s.startswith("RUN") and "requirements.txt" in s and "pip install" in s
     )
 
 
-def _cuda_index(ins: str) -> str | None:
-    m = re.search(r"download\.pytorch\.org/whl/(cu\d+)", ins)
-    return m.group(1) if m else None
+CONSTRAINTS = ROOT / "docker" / "constraints.txt"
+GONE = ("torch", "torchaudio", "stable_whisper")
 
 
-def _torch_install_runs() -> list[str]:
-    return [
-        s
-        for s in _instructions()
-        if s.startswith("RUN") and "download.pytorch.org/whl/" in s
+# Flags may sit between the command and `install` (pip --no-cache-dir install,
+# apt-get -y install), so match up to the next shell separator.
+_PIP_INSTALL = re.compile(r"\bpip[0-9.]*\b[^&|;]*\binstall\b")
+_APT_INSTALL = re.compile(r"\bapt(?:-get)?\b[^&|;]*\binstall\b")
+
+
+def test_nothing_installs_torch():
+    # 2026-12-08: upstream 2026.12.4 dropped stable-ts, the only thing here that
+    # needed torch. Measured on a GPU with and without it: identical subtitles,
+    # same VRAM, 9.47 GB against 21 GB. A torch install that comes back is 4 GB
+    # nobody asked for.
+    for ins in _instructions():
+        assert "download.pytorch.org" not in ins, ins
+        if ins.startswith("RUN") and _PIP_INSTALL.search(ins):
+            assert not re.search(r"\b(torch|torchaudio|stable-ts\S*)\b(?!\.)", ins), ins
+
+
+def test_the_constraints_pin_no_torch_and_no_stable_ts():
+    names = {
+        re.split(r"[=<>!~ ]", line, maxsplit=1)[0].strip().lower().replace("_", "-")
+        for line in CONSTRAINTS.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    assert names, "constraints.txt holds no pins"
+    bad = sorted(
+        n for n in names if n in ("torch", "torchaudio") or n.startswith("stable-ts")
+    )
+    assert not bad, f"constraints.txt still pins {bad}"
+
+
+def test_the_requirements_install_is_constrained():
+    ins = _instructions()[_requirements_run()]
+    assert "-c /constraints.txt" in ins, ins
+
+
+def test_every_pip_install_is_constrained():
+    # One unconstrained install anywhere (before or after the build check) puts
+    # back the unpinned resolve that #73 removed, and can pull torch in after
+    # the check that refuses it has already run.
+    installs = [
+        s for s in _instructions() if s.startswith("RUN") and _PIP_INSTALL.search(s)
     ]
+    assert installs, "no pip install found"
+    for ins in installs:
+        assert "-c /constraints.txt" in ins, ins
 
 
-def test_torch_and_torchaudio_come_from_one_cuda_index_matching_the_base():
-    # #27: torchaudio refuses to import when its CUDA build differs from
-    # torch's ("compiled with different CUDA versions"), which takes
-    # stable_whisper and subgen down with it. Measured 2026-09-17 with
-    # torch 2.13+cu129 next to torchaudio 2.11+cu128.
-    runs = _torch_install_runs()
-    assert runs, "no torch install from download.pytorch.org"
-    # Every index URL, not the first per RUN: torch and torchaudio are installed
-    # in ONE RUN, so a per-RUN first match missed a torchaudio pulled from a
-    # different index (caught by mutation, 2026-09-17).
-    indexes = {i for r in runs for i in re.findall(r"download\.pytorch\.org/whl/(cu\d+)", r)}
-    assert len(indexes) == 1, (
-        f"torch and torchaudio from different CUDA indexes: {indexes}"
-    )
-    index = indexes.pop()
-    base = _index(lambda s: s.startswith("FROM"))
-    m = re.search(r"nvidia/cuda:(\d+)\.(\d+)\.", _instructions()[base])
-    assert m, _instructions()[base]
-    assert index == f"cu{m.group(1)}{m.group(2)}", (
-        f"base image is CUDA {m.group(1)}.{m.group(2)} but wheels come from {index}"
-    )
-    joined = " ".join(runs)
-    assert re.search(r"\btorch==\d+\.\d+\.\d+", joined), joined
-    assert re.search(r"\btorchaudio==\d+\.\d+\.\d+", joined), joined
-
-
-def test_the_build_asserts_the_installed_torch_pair():
-    # pip does not catch a torch/torchaudio CUDA mismatch, and a later
-    # requirements install could in principle move either. The image must
-    # refuse to build unless both import and carry the expected CUDA suffix.
+def test_pip_setuptools_and_wheel_are_purged_by_name_and_checked():
+    # 2026-12-08: `purge --auto-remove python3-pip` alone left jammy's
+    # setuptools 59.6.0 in one of two local builds of the same Dockerfile. The
+    # auto-installed marks live in /var/lib/apt, which is a cache mount shared
+    # between builds. Nothing shadows that copy now torch is gone.
     ins = _instructions()
-    req = _index(lambda s: s.startswith("RUN") and "requirements.txt" in s)
-    checks = [
-        i
-        for i, s in enumerate(ins)
-        if s.startswith("RUN")
-        and "import torch" in s
-        and "torchaudio" in s
-        and "__version__" in s
+    purges = [
+        i for i, s in enumerate(ins) if s.startswith("RUN") and "apt-get purge" in s
     ]
-    assert checks, "no build-time check that imports torch and torchaudio"
-    assert max(checks) > req, "the check must run after the requirements install"
-    index = _cuda_index(" ".join(_torch_install_runs()))
-    assert index and index in ins[max(checks)], (
-        f"the check must assert the {index} suffix on the installed wheels"
+    assert len(purges) == 1, purges
+    purge = ins[purges[0]]
+    assert purges[0] > _requirements_run(), (
+        "pip must still be there for the requirements install"
     )
+    for pkg in (
+        "python3-pip",
+        "python3-setuptools",
+        "python3-wheel",
+        "python3-pkg-resources",
+        "python3-distutils",
+        "python3-lib2to3",
+    ):
+        assert re.search(rf"apt-get purge[^&|;]*\b{pkg}\b", purge), (
+            f"{pkg} is not purged by name"
+        )
+    after = purge.split("apt-get purge", 1)[1]
+    assert "find_spec" in after and "assert not left" in after, (
+        "no check after the purge"
+    )
+    for name in ("pip", "setuptools", "pkg_resources", "wheel"):
+        assert f"'{name}'" in after, (
+            f"the check after the purge does not look for {name}"
+        )
+    later = [
+        s
+        for s in ins[purges[0] + 1 :]
+        if s.startswith("RUN") and (_APT_INSTALL.search(s) or _PIP_INSTALL.search(s))
+    ]
+    assert not later, f"an install after the purge can bring them back: {later}"
 
 
-def test_setuptools_is_pinned_past_the_vulnerable_mirror_copy():
-    # torch 2.13 pulls setuptools, and the pytorch index only mirrors 78.1.0,
-    # which trivy flags HIGH (CVE-2025-47273, plus vendored jaraco.context
-    # CVE-2026-23949 and wheel CVE-2026-24049). 82+ vendors fixed copies.
-    ins = _instructions()[_torch_run()]
-    m = re.search(r"\bsetuptools==(\d+)\.(\d+)\.(\d+)", ins)
-    assert m, "setuptools must be pinned in the torch layer"
-    assert int(m.group(1)) >= 82, m.group(0)
-    check = [s for s in _instructions() if s.startswith("RUN") and "import torch" in s]
-    assert check and f"'{m.group(1)}.{m.group(2)}.{m.group(3)}'" in check[-1], (
-        "the build check must assert the pinned setuptools version"
-    )
+def test_the_build_refuses_an_image_that_grew_torch_back():
+    # pip installs whatever a dependency asks for. The image must refuse to
+    # build when torch, torchaudio or stable-ts is importable after the
+    # requirements install, and when the packages subgen needs are not.
+    ins = _instructions()
+    req = _requirements_run()
+    checks = [i for i, s in enumerate(ins) if s.startswith("RUN") and "find_spec" in s]
+    assert checks, "no build-time check for packages that must be absent"
+    assert min(checks) > req, "the check must run after the requirements install"
+    check = ins[min(checks)]
+    for name in GONE:
+        assert re.search(rf"assert\s+\S*find_spec\('{name}'\) is None", check), (
+            f"the check does not assert that {name} is absent"
+        )
+    m = re.search(r"\bimport ([^;]+);", check)
+    assert m, check
+    imported = {part.strip().split(" as ")[0] for part in m.group(1).split(",")}
+    for name in ("faster_whisper", "ctranslate2", "av"):
+        assert name in imported, f"the check does not import {name}"
+
+
+def test_the_backend_is_named_and_the_queue_file_is_off():
+    env = " ".join(s for s in _instructions() if s.startswith("ENV"))
+    assert re.search(r"\bTRANSCRIBE_BACKEND=faster-whisper(?![\w-])", env), env
+    assert re.search(r'\bQUEUE_FILE=""', env), env
+    assert "CUSTOM_REGROUP" not in env, env
 
 
 def test_release_metadata_comes_after_every_heavy_layer():
@@ -154,22 +196,22 @@ def test_release_metadata_comes_after_every_heavy_layer():
     assert _index(lambda s: "SUBARR_SUBGEN_RELEASE_TAG" in s) > last_run
 
 
-def test_the_package_install_before_torch_does_not_upgrade():
+def test_the_package_install_before_the_requirements_does_not_upgrade():
     ins = _instructions()
-    torch = _torch_run()
-    for s in ins[:torch]:
+    req = _requirements_run()
+    for s in ins[:req]:
         if s.startswith("RUN") and "apt-get" in s:
             assert "apt-get upgrade" not in s, (
-                "an upgrade before torch would bust torch whenever it refreshes"
+                "an upgrade before the requirements layer would bust it whenever it refreshes"
             )
 
 
 def test_the_security_upgrade_is_its_own_later_layer_refreshed_by_a_date_arg():
     ins = _instructions()
-    torch = _torch_run()
+    req = _requirements_run()
     arg = _index(lambda s: s.startswith("ARG APT_REFRESH"))
     upgrade = _index(lambda s: s.startswith("RUN") and "apt-get upgrade" in s)
-    assert torch < arg < upgrade, (torch, arg, upgrade)
+    assert req < arg < upgrade, (req, arg, upgrade)
     # The RUN must REFERENCE the arg, or a changed value is not a cache miss.
     assert "APT_REFRESH" in ins[upgrade], ins[upgrade]
 

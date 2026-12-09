@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Tue, 8 Dec 2026 14:48:35 +1100
+Subject: [PATCH 13/18] 0022: /config checks busy under the load lock and
+ leaves the new model to delete_model
+
+---
+ subgen.py                                | 33 ++++++--
+ tests/subarr_port/test_runtime_config.py | 95 +++++++++++++++++++++++-
+ 2 files changed, 122 insertions(+), 6 deletions(-)
+
+diff --git a/subgen.py b/subgen.py
+index 0c514c3..98ddee3 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -1403,11 +1403,25 @@ def _config_switch_snapshot() -> dict:
+         return dict(_config_switch_state)
+ 
+ 
+-def _perform_config_switch(model_name, compute):
++_CONFIG_BUSY_DETAIL = "jobs queued or processing; retry when idle"
++
++
++def _config_busy() -> bool:
++    """[PATCH 0022] True while a job is queued or running, or a direct task is running."""
++    with active_direct_tasks_lock:
++        return (not task_queue.is_idle()) or active_direct_tasks > 0
++
++
++def _config_switch_locked(model_name, compute):
+     """[PATCH 0022] Unload, set the new values, load. Returns (status code, body)."""
+     global whisper_model, compute_type, model
+     previous_model, previous_compute = whisper_model, compute_type
+     with model_load_lock:  # [PATCH 0027] no other thread loads a model during the switch
++        # [PATCH 0022] Checked with the load lock held: a running job is marked before it loads
++        # the model, and one that starts now waits in start_model() until the switch is over.
++        if _config_busy():
++            return 409, {"ok": False, "reason": "busy", "detail": _CONFIG_BUSY_DETAIL,
++                         "current_model": whisper_model, "current_compute_type": compute_type}
+         try:
+             if model is not None:
+                 try:
+@@ -1449,6 +1463,17 @@ def _perform_config_switch(model_name, compute):
+             }
+ 
+ 
++def _perform_config_switch(model_name, compute):
++    """[PATCH 0022] Switch, then leave the new model to the usual cleanup. Returns (status code, body)."""
++    status_code, body = _config_switch_locked(model_name, compute)
++    if status_code == 200:
++        try:
++            delete_model()
++        except Exception as e:
++            logging.error(f"runtime config: scheduling the model cleanup failed: {e}")
++    return status_code, body
++
++
+ def _async_config_switch(model_name, compute):
+     """[PATCH 0029] Run the switch and record how it ended, for /queue config_switch."""
+     _status, body = _perform_config_switch(model_name, compute)
+@@ -1480,11 +1505,9 @@ def runtime_config(model_name: Union[str, None] = Query(default=None, alias="mod
+         return JSONResponse({"ok": False, "reason": "unknown_model", **current}, status_code=400)
+     if compute is not None and compute not in _ALLOWED_COMPUTE_TYPES:
+         return JSONResponse({"ok": False, "reason": "unknown_compute_type", **current}, status_code=400)
+-    with active_direct_tasks_lock:
+-        busy = (not task_queue.is_idle()) or active_direct_tasks > 0
+-    if busy:
++    if _config_busy():
+         return JSONResponse({"ok": False, "reason": "busy",
+-                             "detail": "jobs queued or processing; retry when idle", **current}, status_code=409)
++                             "detail": _CONFIG_BUSY_DETAIL, **current}, status_code=409)
+     if not wait:
+         # [PATCH 0029] Answer 202 now and switch on a thread; the caller polls /queue config_switch.
+         with _config_switch_lock:
+diff --git a/tests/subarr_port/test_runtime_config.py b/tests/subarr_port/test_runtime_config.py
+index f2683e8..ec17cf0 100644
+--- a/tests/subarr_port/test_runtime_config.py
++++ b/tests/subarr_port/test_runtime_config.py
+@@ -45,7 +45,7 @@ class _FakeModel:
+ 
+ @pytest.fixture
+ def cfg(monkeypatch):
+-    c = types.SimpleNamespace(q=_ParkedQueue(), loads=[], fail={}, lock_owned=[], threads=[], state_at_start=[])
++    c = types.SimpleNamespace(q=_ParkedQueue(), loads=[], fail={}, lock_owned=[], threads=[], state_at_start=[], cleanups=[])
+ 
+     def start_model():
+         """Stub for subgen.start_model: records (model, compute type) and whether the load lock is
+@@ -69,6 +69,8 @@ def cfg(monkeypatch):
+     monkeypatch.setattr(subgen, "model", None)
+     monkeypatch.setattr(subgen, "start_model", start_model)
+     monkeypatch.setattr(subgen, "_start_config_switch", start_config_switch)
++    monkeypatch.setattr(subgen, "clear_vram_on_complete", True)
++    monkeypatch.setattr(subgen, "schedule_model_cleanup", lambda: c.cleanups.append(1))
+     monkeypatch.setattr(subgen, "_config_switch_state", dict(IDLE))
+     c.client = fastapi.testclient.TestClient(subgen.app)
+     c.post = lambda **params: c.client.post("/config", params=params)
+@@ -378,3 +380,94 @@ def test_a9_the_claim_names_the_current_model_for_a_compute_only_switch(cfg):
+     assert r.status_code == 202
+     assert cfg.queue()["config_switch"] == {"state": "switching", "model": "medium", "compute_type": "int8",
+                                             "reason": None, "detail": None, "rolled_back": None}
++
++
++def _busy_sequence(monkeypatch, values):
++    """Replace subgen._config_busy: each call returns the next of `values` and records whether
++    the load lock was held. Returns the list of those records."""
++    held = []
++    answers = list(values)
++
++    def stub():
++        held.append(subgen.model_load_lock._is_owned())
++        return answers.pop(0)
++
++    monkeypatch.setattr(subgen, "_config_busy", stub)
++    return held
++
++
++BUSY = {"ok": False, "reason": "busy", "detail": "jobs queued or processing; retry when idle", **CURRENT}
++
++
++def test_c19_busy_is_checked_again_under_the_load_lock(cfg, monkeypatch):
++    old = _FakeModel("medium")
++    monkeypatch.setattr(subgen, "model", old)
++    held = _busy_sequence(monkeypatch, [False, True])
++    r = cfg.post(model="small")
++    assert r.status_code == 409
++    assert r.json() == BUSY
++    assert held == [False, True]
++    assert old.unloads == 0
++    assert subgen.model is old
++    assert cfg.loads == []
++    assert subgen.whisper_model == "medium"
++    assert cfg.cleanups == []
++    assert subgen.model_load_lock._is_owned() is False
++
++
++def test_c20_a_switch_with_nothing_running_checks_twice(cfg, monkeypatch):
++    held = _busy_sequence(monkeypatch, [False, False])
++    r = cfg.post(model="small")
++    assert r.status_code == 200
++    assert held == [False, True]
++    assert cfg.loads == [("small", "auto")]
++
++
++def test_c21_cleanup_is_left_to_delete_model_after_a_good_switch_only(cfg, monkeypatch):
++    r = cfg.post(model="small")
++    assert r.status_code == 200
++    assert cfg.cleanups == [1]
++    subgen._async_config_switch("base", None)
++    assert cfg.cleanups == [1, 1]
++    cfg.fail["tiny"] = RuntimeError("bad")
++    r = cfg.post(model="tiny")
++    assert r.status_code == 422
++    assert cfg.cleanups == [1, 1]
++    monkeypatch.setattr(subgen, "clear_vram_on_complete", False)
++    r = cfg.post(model="small")
++    assert r.status_code == 200
++    assert cfg.cleanups == [1, 1]
++    monkeypatch.setattr(subgen, "clear_vram_on_complete", True)
++
++    def start_model():
++        cfg.q.put({"path": "/m/late.mkv", "transcribe_or_translate": "transcribe", "force_language": None})
++        subgen.model = _FakeModel(subgen.whisper_model)
++
++    monkeypatch.setattr(subgen, "start_model", start_model)
++    r = cfg.post(model="base")
++    assert r.status_code == 200
++    assert cfg.cleanups == [1, 1]
++
++
++def test_a10_the_thread_body_finds_subgen_busy(cfg, monkeypatch):
++    held = _busy_sequence(monkeypatch, [True])
++    subgen._async_config_switch("small", None)
++    assert held == [True]
++    assert cfg.loads == []
++    assert subgen.whisper_model == "medium"
++    assert cfg.cleanups == []
++    assert cfg.queue()["config_switch"] == {"state": "failed", "model": "medium", "compute_type": "auto", "reason": "busy", "detail": "jobs queued or processing; retry when idle", "rolled_back": None}
++
++
++def test_c22_a_cleanup_error_does_not_change_the_answer(cfg, monkeypatch, caplog):
++    def schedule_model_cleanup():
++        raise RuntimeError("timer")
++
++    monkeypatch.setattr(subgen, "schedule_model_cleanup", schedule_model_cleanup)
++    with caplog.at_level(logging.ERROR):
++        r = cfg.post(model="small")
++    assert r.status_code == 200
++    assert r.json() == {"ok": True, "model": "small", "compute_type": "auto"}
++    assert _messages(caplog) == ["runtime config: scheduling the model cleanup failed: timer"]
++    subgen._async_config_switch("base", None)
++    assert cfg.queue()["config_switch"]["state"] == "done"

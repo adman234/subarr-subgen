@@ -1,75 +1,26 @@
-# Patch application order — quilt-style. Read top-to-bottom by
-# scripts/apply-patches.sh. Comments and blank lines are ignored.
+# Patch application order, read top to bottom by scripts/apply-patches.sh.
+# Comments and blank lines are ignored.
 #
-# Smallest, most-isolated patch first (per-language kwargs) — that's the
-# tooling-validation patch. If it doesn't round-trip cleanly, we have a
-# tooling problem, not a patch problem.
+# The 2026.12 port: one patch per commit of the port branch (port/2026.12.4)
+# on upstream 2026.12.4 (5a33d42). The 67 patches of the 2026.08 line are in
+# git history (the commit before this one). The number at the start of each
+# subject line inside a patch names the old patch it carries forward.
 
-0001-per-language-kwargs.patch
-0002-eager-model-load.patch
-0003-reverse-sort-transcribe-existing.patch
-0004-batch-structured-response.patch
-0005-gsq-return-str.patch
-0006-fastapi-jsonresponse-import.patch
-0007-deduplicated-queue-type-tracking-and-queue-endpoint.patch
-0008-log-language-detection-probability.patch
-0009-audio-language-override.patch
-0010-queue-cancel.patch
-0011-robust-language-detection.patch
-0012-curated-language-prompts.patch
-0013-safe-decode-preset.patch
-0014-per-request-kwargs.patch
-0015-per-request-task.patch
-0016-asr-path-and-kwargs.patch
-0017-asr-vanilla-base.patch
-0018-asr-detected-language.patch
-0020-subgen-kwargs-json-parse.patch
-0021-entrypoint-device-guard.patch
-0022-runtime-config-endpoint.patch
-0023-expose-concurrent-transcriptions.patch
-0024-per-request-ignore-forced.patch
-0025-direct-path-containment-guard.patch
-0026-detect-language-track-param.patch
-0027-config-live-model-and-swap-lock.patch
-0028-bump-patch-rev-v4.16.patch
-0029-async-config-switch.patch
-0030-bump-patch-rev-v4.17.patch
-0031-fix-robust-detect-probability.patch
-0032-bump-patch-rev-v4.18.patch
-0034-bump-patch-rev-v4.19.patch
-0035-bump-patch-rev-v4.20.patch
-0036-bump-patch-rev-v4.21.patch
-0037-no-image-subtitle-coverage.patch
-0038-bump-patch-rev-v4.22.patch
-0039-per-request-bypass-skip.patch
-0040-bump-patch-rev-v4.23.patch
-0041-forced-sidecar-not-full-coverage.patch
-0042-bump-patch-rev-v4.24.patch
-0043-bump-patch-rev-v4.25.patch
-0044-never-self-update.patch
-0045-bump-patch-rev-v4.26.patch
-0046-no-runtime-install.patch
-0047-bump-patch-rev-v4.27.patch
-0048-advertise-skip-audio-languages.patch
-0049-bump-patch-rev-v4.28.patch
-0050-advertise-output-language.patch
-0051-bump-patch-rev-v4.29.patch
-0052-bump-patch-rev-v4.30.patch
-0053-bump-patch-rev-v4.31.patch
-0054-direct-task-claim.patch
-0055-bump-patch-rev-v4.32.patch
-0056-bump-patch-rev-v4.33.patch
-0057-bump-patch-rev-v4.34.patch
-0058-release-cuda-pool-after-failed-load.patch
-0059-bump-patch-rev-v4.35.patch
-0060-bump-patch-rev-v4.36.patch
-0061-bump-patch-rev-v4.37.patch
-0062-advertise-track-choice.patch
-0063-bump-patch-rev-v4.38.patch
-0064-parakeet-backend.patch
-0065-batch-skip-reasons.patch
-0067-per-file-task-naming.patch
-0069-parakeet-monotonic-word-timestamps.patch
-0070-parakeet-bound-onnx-memory.patch
-0071-webhook-written-language.patch
-0072-bump-patch-rev-v4.41.patch
+port-01-scaffold-and-queue-contract-fixture.patch
+port-02-queue-type-tracking-rev-header-queue-skeleton.patch
+port-03-kwargs-layers.patch
+port-04-asr-arena-and-path-guard.patch
+port-05-detection.patch
+port-06-queue-cancel.patch
+port-07-skip-logic.patch
+port-08-batch.patch
+port-09-config-and-queue-contract.patch
+port-10-cuda-pool-release.patch
+port-11-startup-check-device-guard-launcher.patch
+port-12-batch-400s.patch
+port-13-config-busy-under-load-lock.patch
+port-14-background-startup-load-model-load.patch
+port-15-model-load-from-the-start.patch
+port-16-no-torch-cleanup.patch
+port-17-no-torch-cleanup-test-queue-stub.patch
+port-18-start-model-waits-for-cleanup.patch

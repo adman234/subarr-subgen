@@ -1,0 +1,1202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Tue, 8 Dec 2026 02:07:45 +1100
+Subject: [PATCH 07/18] 0024: skip logic (per-request overrides, image
+ subtitles, skip reasons, per-file task)
+
+---
+ subgen.py                                | 183 +++++-
+ tests/subarr_port/test_queue_contract.py |   4 +-
+ tests/subarr_port/test_skip_family.py    | 747 +++++++++++++++++++++++
+ 3 files changed, 900 insertions(+), 34 deletions(-)
+ create mode 100644 tests/subarr_port/test_skip_family.py
+
+diff --git a/subgen.py b/subgen.py
+index 04180ab..688b879 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -47,6 +47,7 @@ transition period. The old names may be deprecated in future versions.
+ 
+ import ast
+ import asyncio
++import contextvars
+ import ctypes
+ import ctypes.util
+ import gc
+@@ -261,6 +262,37 @@ only_match_subgen_subtitles = get_env_with_fallback('SKIP_ONLY_SUBGEN_SUBTITLES'
+ skip_unknown_language = convert_to_bool(os.getenv('SKIP_UNKNOWN_LANGUAGE', False))
+ skip_if_no_audio_language_but_subtitles_exist = get_env_with_fallback('SKIP_IF_NO_LANGUAGE_BUT_SUBTITLES_EXIST', 'SKIP_IF_LANGUAGE_IS_NOT_SET_BUT_SUBTITLES_EXIST', False, convert_to_bool)
+ ignore_forced_subtitles = convert_to_bool(os.getenv('IGNORE_FORCED_SUBTITLES', True))
++# [PATCH 0037] Image subtitle tracks (PGS, VobSub, DVB, XSUB) are pictures, not text, so with
++# IGNORE_IMAGE_SUBTITLES on they do not count as existing subtitles. Off by default: image tracks
++# are on most disc rips, and turning this on queues every such file. The set denies the bitmap
++# codecs (an unknown codec counts as text) and holds the ffprobe name and the decoder name of each.
++IMAGE_SUBTITLE_CODECS = frozenset({
++    'hdmv_pgs_subtitle', 'pgssub',
++    'dvd_subtitle', 'dvdsub',
++    'dvb_subtitle', 'dvbsub',
++    'xsub',
++})
++# A bare .sub is text (MicroDVD) or the VobSub payload; is_image_subtitle_file looks for its .idx.
++IMAGE_SUBTITLE_EXTENSIONS = frozenset({'.idx', '.pgs'})
++ignore_image_subtitles = convert_to_bool(os.getenv('IGNORE_IMAGE_SUBTITLES', False))
++
++
++def is_image_subtitle_codec(codec_name) -> bool:
++    """[PATCH 0037] True only for a codec known to be a bitmap; unknown or missing is False."""
++    return (codec_name or '').strip().lower() in IMAGE_SUBTITLE_CODECS
++
++
++def is_image_subtitle_file(file_path: str) -> bool:
++    """[PATCH 0037] True for a bitmap sidecar. A .sub counts when its .idx sits next to it."""
++    root, ext = os.path.splitext(file_path)
++    ext = ext.lower()
++    if ext in IMAGE_SUBTITLE_EXTENSIONS:
++        return True
++    if ext == '.sub':
++        return os.path.exists(root + '.idx') or os.path.exists(root + '.IDX')
++    return False
++
++
+ should_whisper_detect_audio_language = convert_to_bool(os.getenv('SHOULD_WHISPER_DETECT_AUDIO_LANGUAGE', False))
+ show_in_subname_subgen = convert_to_bool(os.getenv('SHOW_IN_SUBNAME_SUBGEN', True))
+ show_in_subname_model = convert_to_bool(os.getenv('SHOW_IN_SUBNAME_MODEL', True))
+@@ -1374,6 +1406,12 @@ def queue_status():
+             "robust_language_detection": True,
+             "detect_language_track": True,
+             "queue_cancel": True,
++            # [PATCH 0048] [PATCH 0050] [PATCH 0037] The skip and output settings in force.
++            "skip_audio_languages": [code for code in (lang.to_iso_639_1() for lang in skip_audio_languages) if code],
++            "transcribe_or_translate": transcribe_or_translate,
++            "subtitle_language_name": subtitle_language_name or "",
++            "ignore_forced_subtitles": bool(ignore_forced_subtitles),
++            "ignore_image_subtitles": bool(ignore_image_subtitles),
+         },
+     }
+ 
+@@ -2265,7 +2303,8 @@ def detect_language_task(path, original_task_data=None):
+     task_data = {
+         'path': path,
+         'type': 'transcribe',
+-        'transcribe_or_translate': transcribe_or_translate,
++        # [PATCH 0067] the task the file was queued with, else the global
++        'transcribe_or_translate': (original_task_data or {}).get('transcribe_or_translate') or transcribe_or_translate,
+         'force_language': detected_language
+     }
+     
+@@ -3208,7 +3247,7 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
+             subtitle_file_path = file_name + '.lrc'
+             write_lrc(result, subtitle_file_path)
+         else:
+-            subtitle_file_path = name_subtitle(file_path, output_language)
++            subtitle_file_path = name_subtitle(file_path, output_language, task=transcription_type)  # [PATCH 0067]
+             segments_to_srt(result.segments, filepath=subtitle_file_path)
+ 
+         # Trigger the downstream webhook
+@@ -3229,7 +3268,11 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
+     finally:
+         delete_model()
+         
+-def define_subtitle_language_naming(language: LanguageCode, type):
++def _effective_task(task=None) -> str:
++    """[PATCH 0067] The per-file task when given, else the global TRANSCRIBE_OR_TRANSLATE."""
++    return str(task).lower() if task else str(transcribe_or_translate).lower()
++
++def define_subtitle_language_naming(language: LanguageCode, type, task=None):
+     """
+     Determines the naming format for a subtitle language based on the given type. 
+ 
+@@ -3246,7 +3289,7 @@ def define_subtitle_language_naming(language: LanguageCode, type):
+     # This MUST come before switch_dict is built: its values are bound methods,
+     # captured against whatever `language` refers to at construction time. Rebinding
+     # `language` afterwards would leave them pointing at the original language.
+-    if transcribe_or_translate == 'translate':
++    if _effective_task(task) == 'translate':
+         language = LanguageCode.ENGLISH
+     switch_dict = {
+         "ISO_639_1": language.to_iso_639_1,
+@@ -3257,7 +3300,7 @@ def define_subtitle_language_naming(language: LanguageCode, type):
+     }
+     return switch_dict.get(type, language.to_name)()
+ 
+-def name_subtitle(file_path: str, language: LanguageCode) -> str:
++def name_subtitle(file_path: str, language: LanguageCode, task=None) -> str:
+     """
+     Name the subtitle file to be written, based on the source file and the language of the subtitle. 
+     
+@@ -3270,7 +3313,7 @@ def name_subtitle(file_path: str, language: LanguageCode) -> str:
+     """
+     subgen_part = ".subgen" if show_in_subname_subgen else ""
+     model_part = f".{whisper_model}" if show_in_subname_model else ""
+-    lang_part = define_subtitle_language_naming(language, subtitle_language_naming_type)
++    lang_part = define_subtitle_language_naming(language, subtitle_language_naming_type, task=task)
+     
+     return f"{os.path.splitext(file_path)[0]}{subgen_part}{model_part}.{lang_part}.srt"
+     
+@@ -3746,7 +3789,10 @@ def find_default_audio_track_language(audio_tracks):
+             return track['language']
+     return None
+     
+-def gen_subtitles_queue(file_path: str, transcription_type: str, force_language: LanguageCode = LanguageCode.NONE, **task_kwargs) -> bool:
++def gen_subtitles_queue(file_path: str, transcription_type: str, force_language: LanguageCode = LanguageCode.NONE,
++                        audio_language_override: LanguageCode | None = None,
++                        ignore_forced_override: bool | None = None,
++                        bypass_skip: bool = False, **task_kwargs) -> bool:
+     global task_queue
+ 
+     # Check if this file is already in the queue or being processed
+@@ -3762,14 +3808,32 @@ def gen_subtitles_queue(file_path: str, transcription_type: str, force_language:
+     audio_tracks = get_audio_tracks(file_path)
+     audio_langs = [track['language'] for track in audio_tracks]
+ 
++    # [PATCH 0009] A caller that has verified the audio language replaces the file's own tags for
++    # the skip checks, and names the language to transcribe unless one was forced. It does not
++    # bypass SKIP_IF_AUDIO_LANGUAGES: declaring a skipped language skips the file.
++    if audio_language_override is not None:
++        audio_langs = [audio_language_override]
++        if force_language == LanguageCode.NONE or force_language is None:
++            force_language = audio_language_override
++
+     force_language = choose_transcribe_language(file_path, force_language, audio_tracks=audio_tracks)
+ 
+-    if should_skip_file(file_path, force_language, audio_langs=audio_langs):
++    # [PATCH 0024] [PATCH 0039] [PATCH 0067] Per-request values go to the skip check only when
++    # they are set, so a plain call reads exactly as upstream's.
++    skip_options = {}
++    if ignore_forced_override is not None:
++        skip_options["ignore_forced_override"] = ignore_forced_override
++    if bypass_skip:
++        skip_options["bypass_skip"] = True
++    if transcription_type != transcribe_or_translate:
++        skip_options["task"] = transcription_type
++    if should_skip_file(file_path, force_language, audio_langs=audio_langs, **skip_options):
+         return False
+ 
+     # Detect audio language via Whisper if no language is known and detection is enabled
+     if not force_language and should_whisper_detect_audio_language:
+-        detect_task = {'path': file_path, 'type': "detect_language"}
++        # [PATCH 0067] the detect step hands the task on to the transcription it queues
++        detect_task = {'path': file_path, 'type': "detect_language", 'transcribe_or_translate': transcription_type}
+         detect_task.update(task_kwargs)
+         task_queue.put(detect_task)
+         return True
+@@ -3804,7 +3868,39 @@ def restore_queue() -> int:
+         logging.info(f"Restored {queued} of {len(saved)} queued file(s) from the last run")
+     return queued
+ 
+-def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=None) -> bool:
++# [PATCH 0065] Which should_skip_file rule fired, for the skip_reasons a /batch reply reports.
++# A ContextVar, so calls on different threads never read each other's reason. should_skip_file
++# still returns a bool.
++SKIP_REASONS = frozenset({
++    "lrc_exists",                 # 1: audio file with an .lrc beside it
++    "unknown_language",           # 2: audio language unknown and SKIP_UNKNOWN_LANGUAGE
++    "unknown_language_has_subs",  # 2: audio language unknown, the file has embedded subtitles
++    "no_preferred_audio",         # 3a: LIMIT_TO_PREFERRED_AUDIO_LANGUAGE, no match
++    "audio_lang",                 # 3b: audio language in SKIP_IF_AUDIO_LANGUAGES
++    "internal_sub",               # 4: target-language subtitle embedded in the file
++    "external_sub",               # 4: target-language sidecar on disk
++    "named_sub",                  # 4b and 6: sidecar named by SUBTITLE_LANGUAGE_NAME
++    "output_exists",              # 4c: the file subgen would write already exists
++    "internal_sub_configured",    # 5a: SKIP_IF_INTERNAL_SUBTITLES_LANGUAGE embedded
++    "skip_sub_language",          # 5b: embedded subtitle language in SKIP_SUBTITLE_LANGUAGES
++})
++_skip_reason = contextvars.ContextVar("subgen_skip_reason", default=None)
++# Set by subtitle_exists_in_language so check 4 can tell an embedded copy from a sidecar.
++_target_sub_internal = contextvars.ContextVar("subgen_target_sub_internal", default=False)
++
++
++def current_skip_reason():
++    """[PATCH 0065] Why the last should_skip_file call in this context skipped; None when it did not."""
++    return _skip_reason.get()
++
++
++def _skip_because(reason: str) -> bool:
++    _skip_reason.set(reason)
++    return True
++
++def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=None,
++                     ignore_forced_override: bool | None = None,
++                     bypass_skip: bool = False, task=None) -> bool:
+     """
+     Determines if subtitle generation should be skipped for a file.
+ 
+@@ -3818,7 +3914,13 @@ def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=
+     """
+     base_name = os.path.basename(file_path)
+     file_name, file_ext = os.path.splitext(base_name)
+-    if transcribe_or_translate == 'translate':
++    _skip_reason.set(None)  # [PATCH 0065] no reason left over from an earlier call
++    _target_sub_internal.set(False)
++    # [PATCH 0039] The caller has decided this file needs a transcript, so no rule may overrule it.
++    if bypass_skip:
++        logging.info(f"bypass_skip: skip checks bypassed by request for {base_name}")
++        return False
++    if _effective_task(task) == 'translate':  # [PATCH 0067]
+         target_language = LanguageCode.ENGLISH  # Force our target language as english if we are translating
+ 
+     # 1. Skip if it's an audio file and an LRC file already exists.
+@@ -3826,16 +3928,16 @@ def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=
+         lrc_path = os.path.join(os.path.dirname(file_path), f"{file_name}.lrc")
+         if os.path.exists(lrc_path):
+             logging.info(f"Skipping {base_name}: LRC file already exists.")
+-            return True
++            return _skip_because("lrc_exists")
+ 
+     # 2. Audio language is unknown — two independent skip conditions for this case.
+     if target_language == LanguageCode.NONE:
+         if skip_unknown_language:
+             logging.info(f"Skipping {base_name}: Audio language unknown and SKIP_UNKNOWN_LANGUAGE is enabled.")
+-            return True
++            return _skip_because("unknown_language")
+         if skip_if_no_audio_language_but_subtitles_exist and get_subtitle_languages(file_path):
+             logging.info(f"Skipping {base_name}: Audio language unknown but internal subtitles already exist.")
+-            return True
++            return _skip_because("unknown_language_has_subs")
+ 
+     # 3. Audio track checks (cheap — audio_langs pre-fetched by caller).
+     if audio_langs is None:
+@@ -3846,12 +3948,12 @@ def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=
+         if not any(lang in preferred_audio_languages for lang in audio_langs):
+             preferred_names = [lang.to_name() for lang in preferred_audio_languages]
+             logging.info(f"Skipping {base_name}: No preferred audio tracks found (looking for {', '.join(preferred_names)})")
+-            return True
++            return _skip_because("no_preferred_audio")
+ 
+     # 3b. Skip if audio language is in the explicit skip list.
+     if any(lang in skip_audio_languages for lang in audio_langs):
+         logging.info(f"Skipping {base_name}: Contains a skipped audio language.")
+-        return True
++        return _skip_because("audio_lang")
+ 
+     # 4. Skip if a subtitle already exists in the target language.
+     if skip_if_target_subtitle_exists:
+@@ -3860,26 +3962,28 @@ def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=
+         # and only look for the specifically named output below.
+         named_output_configured = subtitle_language_name and LanguageCode.is_valid_language(subtitle_language_name)
+         if not (target_language == LanguageCode.NONE and named_output_configured):
+-            if subtitle_exists_in_language(file_path, target_language):
++            # [PATCH 0024] the per-request override is passed only when it is set
++            forced_option = {} if ignore_forced_override is None else {"ignore_forced_override": ignore_forced_override}
++            if subtitle_exists_in_language(file_path, target_language, **forced_option):
+                 if target_language == LanguageCode.NONE:
+                     logging.info(f"Skipping {base_name}: Subtitles already exist and audio language could not be detected from file metadata.")
+                 else:
+                     lang_name = target_language.to_name()
+                     logging.info(f"Skipping {base_name}: Subtitles already exist in {lang_name}.")
+-                return True
++                return _skip_because("internal_sub" if _target_sub_internal.get() else "external_sub")
+ 
+         # Since SUBTITLE_LANGUAGE_NAME overrides the output filename, check if it exists in the folder.
+         if named_output_configured:
+             external_lang = LanguageCode.from_string(subtitle_language_name)
+             if has_external_subtitle_in_language(file_path, external_lang, recursion=True, only_match_subgen_subtitles=only_match_subgen_subtitles):
+                 logging.info(f"Skipping {base_name}: Subtitles already exist in custom name '{subtitle_language_name}'.")
+-                return True
++                return _skip_because("named_sub")
+ 
+         # Check: Does the exact file Subgen intends to create already exist?
+-        expected_output = name_subtitle(file_path, target_language)
++        expected_output = name_subtitle(file_path, target_language, task=task)  # [PATCH 0067]
+         if os.path.exists(expected_output):
+             logging.info(f"Skipping {base_name}: Generated subtitle '{os.path.basename(expected_output)}' already exists.")
+-            return True
++            return _skip_because("output_exists")
+ 
+     # 5. Internal subtitle checks (grouped — both examine streams inside the container).
+ 
+@@ -3887,12 +3991,12 @@ def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=
+     if skip_if_internal_sub_language and has_internal_subtitle_in_language(file_path, skip_if_internal_sub_language):
+         lang_name = skip_if_internal_sub_language.to_name()
+         logging.info(f"Skipping {base_name}: Internal subtitles in {lang_name} already exist.")
+-        return True
++        return _skip_because("internal_sub_configured")
+ 
+     # 5b. Skip if any embedded subtitle language is in the skip list.
+     if skip_subtitle_languages and any(lang in skip_subtitle_languages for lang in get_subtitle_languages(file_path)):
+         logging.info(f"Skipping {base_name}: Contains a skipped subtitle language.")
+-        return True
++        return _skip_because("skip_sub_language")
+ 
+     # 6. Skip if an external subtitle exists matching the custom subtitle_language_name.
+     #    Note: this overlaps with check 4b when skip_if_target_subtitle_exists is also True;
+@@ -3902,7 +4006,7 @@ def should_skip_file(file_path: str, target_language: LanguageCode, audio_langs=
+         if has_external_subtitle_in_language(file_path, external_lang, recursion=True, only_match_subgen_subtitles=only_match_subgen_subtitles):
+             lang_name = external_lang.to_name()
+             logging.info(f"Skipping {base_name}: External subtitles in {lang_name} already exist.")
+-            return True
++            return _skip_because("named_sub")
+ 
+     return False
+     
+@@ -3941,7 +4045,7 @@ def get_audio_languages(video_path):
+     audio_tracks = get_audio_tracks(video_path)
+     return [track['language'] for track in audio_tracks] 
+ 
+-def subtitle_exists_in_language(video_file, target_language: LanguageCode):
++def subtitle_exists_in_language(video_file, target_language: LanguageCode, ignore_forced_override: bool | None = None):
+     """
+     Determines if a subtitle file with the target language is available for a specified video file.
+ 
+@@ -3957,11 +4061,13 @@ def subtitle_exists_in_language(video_file, target_language: LanguageCode):
+     """
+     # Embedded tracks can never be subgen-created files, so when only_match_subgen_subtitles
+     # is set, internal subtitle streams should not count as coverage.
+-    internal = (not only_match_subgen_subtitles) and has_internal_subtitle_in_language(video_file, target_language)
+-    external = has_external_subtitle_in_language(video_file, target_language, recursion=True, only_match_subgen_subtitles=only_match_subgen_subtitles)
++    # [PATCH 0024] the per-request override reaches the embedded check and the sidecar check
++    internal = (not only_match_subgen_subtitles) and has_internal_subtitle_in_language(video_file, target_language, ignore_forced_override=ignore_forced_override)
++    external = has_external_subtitle_in_language(video_file, target_language, recursion=True, only_match_subgen_subtitles=only_match_subgen_subtitles, ignore_forced_override=ignore_forced_override)
++    _target_sub_internal.set(bool(internal))  # [PATCH 0065] embedded wins when both exist
+     return internal or external
+ 
+-def has_internal_subtitle_in_language(video_file: str, target_language: LanguageCode) -> bool:
++def has_internal_subtitle_in_language(video_file: str, target_language: LanguageCode, ignore_forced_override: bool | None = None) -> bool:
+     """
+     Checks whether a video container has an embedded subtitle track in the given language.
+     Forced subtitle tracks are excluded when ignore_forced_subtitles is enabled,
+@@ -3975,6 +4081,8 @@ def has_internal_subtitle_in_language(video_file: str, target_language: Language
+     Returns:
+         True if a matching embedded subtitle stream is found, False otherwise.
+     """
++    # [PATCH 0024] a per-request value wins over IGNORE_FORCED_SUBTITLES for this call
++    ignore_forced = ignore_forced_subtitles if ignore_forced_override is None else ignore_forced_override
+     facts = probe_cache.get_facts(video_file, ffmpeg.probe)
+     if facts is None:
+         return False
+@@ -3988,7 +4096,11 @@ def has_internal_subtitle_in_language(video_file: str, target_language: Language
+         )
+         if stream.get('codec_type') == 'subtitle' and 'language' in stream['tags']:
+             lang_tag = stream['tags']['language']
+-            if ignore_forced_subtitles and is_forced:
++            # [PATCH 0037] a bitmap track is not coverage, forced or not
++            if ignore_image_subtitles and is_image_subtitle_codec(stream.get('codec_name')):
++                logging.debug(f"Skipping image-based subtitle stream (codec={stream.get('codec_name')}, language={lang_tag}) in {video_file}")
++                continue
++            if ignore_forced and is_forced:
+                 logging.debug(f"Skipping forced subtitle stream (language={lang_tag}) in {video_file}")
+                 continue
+             if LanguageCode.from_string(lang_tag.lower()) == target_language:
+@@ -4059,7 +4171,7 @@ def _dir_cache_scan():
+     finally:
+         _scan_dir_cache.cache = None
+ 
+-def has_external_subtitle_in_language(video_file: str, target_language: LanguageCode, recursion: bool = True, only_match_subgen_subtitles: bool = False) -> bool:
++def has_external_subtitle_in_language(video_file: str, target_language: LanguageCode, recursion: bool = True, only_match_subgen_subtitles: bool = False, ignore_forced_override: bool | None = None) -> bool:
+     """Checks if the given folder has a subtitle file with the given language.
+     Args:
+         video_file (str): The path of the video file.
+@@ -4069,6 +4181,8 @@ def has_external_subtitle_in_language(video_file: str, target_language: Language
+     Returns:
+         bool: True if a matching subtitle file is found, False otherwise.
+     """
++    # [PATCH 0024] a per-request value wins over IGNORE_FORCED_SUBTITLES for this call
++    ignore_forced = ignore_forced_subtitles if ignore_forced_override is None else ignore_forced_override
+     video_folder = os.path.dirname(video_file)
+     video_name = os.path.splitext(os.path.basename(video_file))[0]
+ 
+@@ -4085,6 +4199,11 @@ def has_external_subtitle_in_language(video_file: str, target_language: Language
+         if not subtitle_name.startswith(video_name):
+             continue
+ 
++        # [PATCH 0037] .idx and .pgs, and a .sub with its .idx, are bitmaps, not coverage
++        if ignore_image_subtitles and is_image_subtitle_file(os.path.join(video_folder, file_name)):
++            logging.debug(f"Skipping image-based subtitle file {file_name} for {video_file}")
++            continue
++
+         # Extract parts after video filename
+         subtitle_parts = subtitle_name[len(video_name):].lstrip(".").split(".")
+ 
+@@ -4092,7 +4211,7 @@ def has_external_subtitle_in_language(video_file: str, target_language: Language
+         # embedded forced tracks) they don't count as full coverage. Check the
+         # parts list rather than the raw name so both "Movie.en.forced.srt" and
+         # "Movie.forced.en.srt" match, and a title containing "forced" doesn't.
+-        if ignore_forced_subtitles and any(part.lower() == "forced" for part in subtitle_parts):
++        if ignore_forced and any(part.lower() == "forced" for part in subtitle_parts):
+             logging.debug(f"Skipping forced subtitle file {file_name} for {video_file}")
+             continue
+ 
+@@ -4118,7 +4237,7 @@ def has_external_subtitle_in_language(video_file: str, target_language: Language
+     if recursion:
+         subdirs = cache.subdirs_to_search(video_folder) if cache is not None else listing.subdirs
+         for name in subdirs:
+-            if has_external_subtitle_in_language(os.path.join(video_folder, name, os.path.basename(video_file)), target_language, False, only_match_subgen_subtitles):
++            if has_external_subtitle_in_language(os.path.join(video_folder, name, os.path.basename(video_file)), target_language, False, only_match_subgen_subtitles, ignore_forced_override):
+                 return True
+ 
+     return False
+diff --git a/tests/subarr_port/test_queue_contract.py b/tests/subarr_port/test_queue_contract.py
+index 5c38cc4..4219a5b 100644
+--- a/tests/subarr_port/test_queue_contract.py
++++ b/tests/subarr_port/test_queue_contract.py
+@@ -26,7 +26,7 @@ LANDED_TOP_LEVEL = [
+     "subarr_subgen_release_tag",
+     "capabilities",
+ ]
+-LANDED_CAPABILITIES = {"curated_language_prompts", "safe_decode_preset", "asr_arena", "asr_vanilla_base", "asr_detected_language", "robust_language_detection", "detect_language_track", "queue_cancel"}
++LANDED_CAPABILITIES = {"curated_language_prompts", "safe_decode_preset", "asr_arena", "asr_vanilla_base", "asr_detected_language", "robust_language_detection", "detect_language_track", "queue_cancel", "skip_audio_languages", "transcribe_or_translate", "subtitle_language_name", "ignore_forced_subtitles", "ignore_image_subtitles"}
+ 
+ 
+ def _json_type(value):
+@@ -302,7 +302,7 @@ def test_t17_capability_set(monkeypatch):
+     q = _ParkedQueue()
+     monkeypatch.setattr(subgen, "task_queue", q)
+     body = _client().get("/queue").json()
+-    assert all(v is True for v in body["capabilities"].values())
++    assert all(_type_accepted(v, FIXTURE["capabilities"][k]) for k, v in body["capabilities"].items())
+     assert set(body["capabilities"]) == LANDED_CAPABILITIES
+     assert LANDED_CAPABILITIES <= set(FIXTURE["capabilities"])
+ 
+diff --git a/tests/subarr_port/test_skip_family.py b/tests/subarr_port/test_skip_family.py
+new file mode 100644
+index 0000000..6dbc506
+--- /dev/null
++++ b/tests/subarr_port/test_skip_family.py
+@@ -0,0 +1,747 @@
++import os, sys
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
++import subgen
++
++import logging
++import queue
++import threading
++import time
++import types
++
++import fastapi.testclient
++import pytest
++
++from language_code import LanguageCode
++
++
++EN = LanguageCode.ENGLISH
++FR = LanguageCode.FRENCH
++ES = LanguageCode.SPANISH
++JA = LanguageCode.JAPANESE
++NONE = LanguageCode.NONE
++
++DEFAULTS = {
++    "transcribe_or_translate": "transcribe",
++    "lrc_for_audio_files": True,
++    "skip_unknown_language": False,
++    "skip_if_target_subtitle_exists": True,
++    "skip_if_internal_sub_language": LanguageCode.NONE,
++    "skip_if_external_sub_exists": False,
++    "subtitle_language_name": "",
++    "skip_subtitle_languages": [],
++    "limit_to_preferred_audio_languages": False,
++    "preferred_audio_languages": [LanguageCode.ENGLISH],
++    "skip_audio_languages": [],
++    "only_match_subgen_subtitles": False,
++    "skip_if_no_audio_language_but_subtitles_exist": False,
++    "ignore_forced_subtitles": True,
++    "ignore_image_subtitles": False,
++    "should_whisper_detect_audio_language": False,
++    "force_detected_language_to": LanguageCode.NONE,
++    "show_in_subname_subgen": True,
++    "show_in_subname_model": True,
++    "whisper_model": "medium",
++    "subtitle_language_naming_type": "ISO_639_2_B",
++    "use_path_mapping": False,
++}
++
++
++def _audio(language=None, index=0):
++    tags = {} if language is None else {"language": language}
++    return {"index": index, "codec_type": "audio", "codec_name": "aac", "channels": 2,
++            "tags": tags, "disposition": {"default": 1}}
++
++
++def _sub(language, codec="subrip", forced=False, index=1):
++    return {"index": index, "codec_type": "subtitle", "codec_name": codec, "channels": 0,
++            "tags": {"language": language}, "disposition": {"forced": 1 if forced else 0}}
++
++
++class _ParkedQueue(subgen.DeduplicatedQueue):
++    """The module's real worker threads get nothing from it; tests take tasks with _take()."""
++    def get(self, block=True, timeout=None):
++        time.sleep(0.05)
++        raise queue.Empty
++
++
++def _take(q):
++    return subgen.DeduplicatedQueue.get(q, block=False)
++
++
++@pytest.fixture
++def rig(monkeypatch, tmp_path):
++    r = types.SimpleNamespace(dir=tmp_path, streams={}, q=_ParkedQueue())
++
++    def probe(path):
++        return {"streams": r.streams.get(os.path.basename(path), [])}
++
++    def media(name="a.mkv", streams=None, sidecars=()):
++        """Create the media file, register its probe result, create sidecars (paths relative to
++        the media folder, "Subs/a.en.srt" makes the folder). Returns the media path as str."""
++        path = tmp_path / name
++        path.touch()
++        r.streams[name] = [_audio("eng")] if streams is None else streams
++        for sidecar in sidecars:
++            target = tmp_path / sidecar
++            target.parent.mkdir(parents=True, exist_ok=True)
++            target.touch()
++        return str(path)
++
++    saved_db_path = subgen.probe_cache._db_path
++    subgen.probe_cache.configure("")
++    monkeypatch.setattr(subgen.ffmpeg, "probe", probe)
++    monkeypatch.setattr(subgen, "task_queue", r.q)
++    for name, value in DEFAULTS.items():
++        monkeypatch.setattr(subgen, name, value)
++    r.media = media
++    r.client = fastapi.testclient.TestClient(subgen.app)
++    yield r
++    subgen.probe_cache.configure(saved_db_path)
++
++
++def _messages(caplog, level=logging.INFO):
++    return [rec.getMessage() for rec in caplog.records if rec.levelno == level]
++
++
++def _record_skip_calls(monkeypatch, result=False):
++    """Replace should_skip_file with a stub that records each call. Returns the list of
++    (path, language, audio_langs, extra keyword arguments)."""
++    calls = []
++
++    def stub(path, lang, audio_langs=None, **extra):
++        calls.append((path, lang, audio_langs, extra))
++        return result
++
++    monkeypatch.setattr(subgen, "should_skip_file", stub)
++    return calls
++
++
++def _run_gen_subtitles(monkeypatch, task, detected="fr"):
++    """Run the real gen_subtitles with the model and the writers stubbed. Returns the list of
++    subtitle paths it wrote."""
++    written = []
++    info = types.SimpleNamespace(language=detected)
++    monkeypatch.setattr(subgen, "transcribe_backend", "faster-whisper")
++    monkeypatch.setattr(subgen, "start_model", lambda: None)
++    monkeypatch.setattr(subgen, "delete_model", lambda: None)
++    monkeypatch.setattr(subgen, "handle_multiple_audio_tracks", lambda *a, **k: None)
++    monkeypatch.setattr(subgen, "model", types.SimpleNamespace(transcribe=lambda data, **kw: (iter(()), info)))
++    monkeypatch.setattr(subgen, "_consume_segments_with_progress", lambda gen, info, name: [])
++    monkeypatch.setattr(subgen, "extract_words", lambda segments: [])
++    monkeypatch.setattr(subgen, "split_segments", lambda words, name="": [{"start": 0.0, "end": 1.0, "text": "x"}])
++    monkeypatch.setattr(subgen, "appendLine", lambda result: None)
++    monkeypatch.setattr(subgen, "segments_to_srt", lambda segments, filepath=None: written.append(filepath))
++    monkeypatch.setattr(subgen, "send_completion_webhook", lambda *a, **k: None)
++    subgen.gen_subtitles("/m/a.mkv", task, FR)
++    return written
++
++
++def test_r17_reason_is_thread_local(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "skip_audio_languages", [EN])
++    p = rig.media()
++    seen = []
++
++    def work():
++        seen.append((subgen.should_skip_file(p, FR, audio_langs=[EN]), subgen.current_skip_reason()))
++
++    thread = threading.Thread(target=work)
++    thread.start()
++    thread.join()
++    assert seen == [(True, "audio_lang")]
++    assert subgen.current_skip_reason() is None
++
++
++# --- Naming and the per-file task (N) ---------------------------------------
++
++def test_n1_effective_task(rig, monkeypatch):
++    assert subgen._effective_task() == "transcribe"
++    assert subgen._effective_task("TRANSLATE") == "translate"
++    assert subgen._effective_task("") == "transcribe"
++    assert subgen._effective_task(None) == "transcribe"
++    monkeypatch.setattr(subgen, "transcribe_or_translate", "Translate")
++    assert subgen._effective_task() == "translate"
++    assert subgen._effective_task("transcribe") == "transcribe"
++
++
++def test_n2_naming_task_override(rig, monkeypatch):
++    assert subgen.define_subtitle_language_naming(FR, "ISO_639_1", task="translate") == "en"
++    assert subgen.define_subtitle_language_naming(FR, "ISO_639_1") == "fr"
++    monkeypatch.setattr(subgen, "transcribe_or_translate", "translate")
++    assert subgen.define_subtitle_language_naming(FR, "ISO_639_1") == "en"
++    assert subgen.define_subtitle_language_naming(FR, "ISO_639_1", task="transcribe") == "fr"
++
++
++def test_n3_name_subtitle_task(rig):
++    assert subgen.name_subtitle("/m/a.mkv", FR) == "/m/a.subgen.medium.fre.srt"
++    assert subgen.name_subtitle("/m/a.mkv", FR, task="translate") == "/m/a.subgen.medium.eng.srt"
++
++
++def test_n4_name_subtitle_custom_name(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "subtitle_language_name", "xx")
++    assert subgen.name_subtitle("/m/a.mkv", FR, task="translate") == "/m/a.subgen.medium.xx.srt"
++
++
++def test_n5_gen_subtitles_names_with_task(rig, monkeypatch):
++    assert _run_gen_subtitles(monkeypatch, "translate") == ["/m/a.subgen.medium.eng.srt"]
++    monkeypatch.setattr(subgen, "transcribe_or_translate", "translate")
++    assert _run_gen_subtitles(monkeypatch, "transcribe") == ["/m/a.subgen.medium.fre.srt"]
++
++
++def test_n6_detect_task_carries_task(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "start_model", lambda: None)
++    monkeypatch.setattr(subgen, "delete_model", lambda: None)
++
++    def boom(*a, **k):
++        raise RuntimeError("no audio")
++
++    monkeypatch.setattr(subgen, "extract_audio_segment_to_memory", boom)
++    r1 = subgen.detect_language_task(
++        "/m/a.mkv",
++        original_task_data={"path": "/m/a.mkv", "type": "detect_language", "transcribe_or_translate": "translate"},
++    )
++    r2 = subgen.detect_language_task(
++        "/m/a.mkv", original_task_data={"path": "/m/a.mkv", "type": "detect_language"},
++    )
++    r3 = subgen.detect_language_task("/m/a.mkv", original_task_data=None)
++    assert r1["transcribe_or_translate"] == "translate"
++    assert r2["transcribe_or_translate"] == "transcribe"
++    assert r3["transcribe_or_translate"] == "transcribe"
++    assert r1["type"] == "transcribe"
++    assert r2["type"] == "transcribe"
++    assert r3["type"] == "transcribe"
++
++
++# --- should_skip_file (S) ---------------------------------------------------
++
++def test_s1_bypass_skip_logs(rig, caplog):
++    caplog.set_level(logging.INFO)
++    p = rig.media(streams=[_audio("eng"), _sub("eng")])
++    assert subgen.should_skip_file(p, EN) is True
++    caplog.clear()
++    assert subgen.should_skip_file(p, EN, bypass_skip=True) is False
++    assert subgen.current_skip_reason() is None
++    matching = [m for m in _messages(caplog, logging.INFO)
++                if m == "bypass_skip: skip checks bypassed by request for a.mkv"]
++    assert len(matching) == 1
++
++
++def test_s2_rules_and_bypass(rig, monkeypatch):
++    p = rig.media()
++    monkeypatch.setattr(subgen, "skip_unknown_language", True)
++    assert subgen.should_skip_file(p, NONE) is True
++    assert subgen.should_skip_file(p, NONE, bypass_skip=True) is False
++    monkeypatch.setattr(subgen, "skip_unknown_language", DEFAULTS["skip_unknown_language"])
++
++    monkeypatch.setattr(subgen, "skip_audio_languages", [EN])
++    assert subgen.should_skip_file(p, FR, audio_langs=[EN]) is True
++    assert subgen.should_skip_file(p, FR, audio_langs=[EN], bypass_skip=True) is False
++    monkeypatch.setattr(subgen, "skip_audio_languages", DEFAULTS["skip_audio_languages"])
++
++    monkeypatch.setattr(subgen, "limit_to_preferred_audio_languages", True)
++    assert subgen.should_skip_file(p, FR, audio_langs=[FR]) is True
++    assert subgen.should_skip_file(p, FR, audio_langs=[FR], bypass_skip=True) is False
++    monkeypatch.setattr(subgen, "limit_to_preferred_audio_languages",
++                        DEFAULTS["limit_to_preferred_audio_languages"])
++
++    mp3 = rig.media("s.mp3", sidecars=["s.lrc"])
++    assert subgen.should_skip_file(mp3, EN) is True
++    assert subgen.should_skip_file(mp3, EN, bypass_skip=True) is False
++
++
++def test_s3_effective_task_check4(rig, monkeypatch):
++    p = rig.media(streams=[_audio("fre")], sidecars=["a.en.srt"])
++    assert subgen.should_skip_file(p, FR) is False
++    assert subgen.should_skip_file(p, FR, task="translate") is True
++    assert subgen.current_skip_reason() == "external_sub"
++    monkeypatch.setattr(subgen, "transcribe_or_translate", "translate")
++    assert subgen.should_skip_file(p, FR) is True
++    assert subgen.should_skip_file(p, FR, task="transcribe") is False
++
++
++def test_s4_output_exists(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "subtitle_exists_in_language", lambda *a, **k: False)
++    p = rig.media(sidecars=["a.subgen.medium.eng.srt"])
++    assert subgen.should_skip_file(p, FR) is False
++    assert subgen.should_skip_file(p, FR, task="translate") is True
++    assert subgen.current_skip_reason() == "output_exists"
++
++
++# --- The forced override (F) ------------------------------------------------
++
++def test_f1_internal_forced_override(rig, monkeypatch):
++    p = rig.media(streams=[_audio("eng"), _sub("eng", forced=True)])
++    assert subgen.has_internal_subtitle_in_language(p, EN) is False
++    assert subgen.has_internal_subtitle_in_language(p, EN, ignore_forced_override=False) is True
++    monkeypatch.setattr(subgen, "ignore_forced_subtitles", False)
++    assert subgen.has_internal_subtitle_in_language(p, EN) is True
++    assert subgen.has_internal_subtitle_in_language(p, EN, ignore_forced_override=True) is False
++
++
++def test_f2_external_forced_override(rig, monkeypatch):
++    p = rig.media(sidecars=["a.en.forced.srt"])
++    assert subgen.has_external_subtitle_in_language(p, EN) is False
++    assert subgen.has_external_subtitle_in_language(p, EN, ignore_forced_override=False) is True
++    monkeypatch.setattr(subgen, "ignore_forced_subtitles", False)
++    assert subgen.has_external_subtitle_in_language(p, EN) is True
++    assert subgen.has_external_subtitle_in_language(p, EN, ignore_forced_override=True) is False
++
++
++def test_f3_external_forced_override_subfolder(rig, monkeypatch):
++    p = rig.media(sidecars=["Subs/a.en.forced.srt"])
++    assert subgen.has_external_subtitle_in_language(p, EN) is False
++    assert subgen.has_external_subtitle_in_language(p, EN, ignore_forced_override=False) is True
++    monkeypatch.setattr(subgen, "ignore_forced_subtitles", False)
++    assert subgen.has_external_subtitle_in_language(p, EN) is True
++    assert subgen.has_external_subtitle_in_language(p, EN, ignore_forced_override=True) is False
++
++
++def test_f4_subtitle_exists_forced_override(rig):
++    p = rig.media(streams=[_audio("eng"), _sub("eng", forced=True)])
++    assert subgen.subtitle_exists_in_language(p, EN) is False
++    assert subgen.subtitle_exists_in_language(p, EN, ignore_forced_override=False) is True
++    q = rig.media("b.mkv", sidecars=["b.en.forced.srt"])
++    assert subgen.subtitle_exists_in_language(q, EN) is False
++    assert subgen.subtitle_exists_in_language(q, EN, ignore_forced_override=False) is True
++
++
++def test_f5_skip_forced_override(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "ignore_forced_subtitles", False)
++    p = rig.media(streams=[_audio("eng"), _sub("eng", forced=True)])
++    assert subgen.should_skip_file(p, EN) is True
++    assert subgen.current_skip_reason() == "internal_sub"
++    assert subgen.should_skip_file(p, EN, ignore_forced_override=True) is False
++
++
++def test_f6_override_not_check5a(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "ignore_forced_subtitles", False)
++    monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", False)
++    monkeypatch.setattr(subgen, "skip_if_internal_sub_language", EN)
++    p = rig.media(streams=[_audio("eng"), _sub("eng", forced=True)])
++    assert subgen.should_skip_file(p, FR, ignore_forced_override=True) is True
++    assert subgen.current_skip_reason() == "internal_sub_configured"
++
++
++def test_f7_override_not_check5b(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "ignore_forced_subtitles", False)
++    monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", False)
++    monkeypatch.setattr(subgen, "skip_subtitle_languages", [EN])
++    p = rig.media(streams=[_audio("eng"), _sub("eng", forced=True)])
++    assert subgen.should_skip_file(p, FR, ignore_forced_override=True) is True
++    assert subgen.current_skip_reason() == "skip_sub_language"
++
++
++def test_f8_override_only_when_set(rig, monkeypatch):
++    p = rig.media()
++    monkeypatch.setattr(subgen, "subtitle_exists_in_language", lambda f, lang: True)
++    assert subgen.should_skip_file(p, EN) is True
++    assert subgen.current_skip_reason() == "external_sub"
++    seen = []
++
++    def stub(f, lang, **extra):
++        seen.append(extra)
++        return False
++
++    monkeypatch.setattr(subgen, "subtitle_exists_in_language", stub)
++    assert subgen.should_skip_file(p, EN, ignore_forced_override=True) is False
++    assert subgen.should_skip_file(p, EN, ignore_forced_override=False) is False
++    assert subgen.should_skip_file(p, EN) is False
++    assert seen == [
++        {"ignore_forced_override": True},
++        {"ignore_forced_override": False},
++        {},
++    ]
++
++
++def test_f9_override_not_check4b(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "subtitle_language_name", "es")
++    p = rig.media(sidecars=["a.es.forced.srt"])
++    assert subgen.should_skip_file(p, EN) is False
++    assert subgen.should_skip_file(p, EN, ignore_forced_override=False) is False
++    monkeypatch.setattr(subgen, "ignore_forced_subtitles", False)
++    assert subgen.should_skip_file(p, EN, ignore_forced_override=True) is True
++    assert subgen.current_skip_reason() == "named_sub"
++
++
++def test_f10_override_not_check6(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", False)
++    monkeypatch.setattr(subgen, "skip_if_external_sub_exists", True)
++    monkeypatch.setattr(subgen, "subtitle_language_name", "es")
++    p = rig.media(sidecars=["a.es.forced.srt"])
++    assert subgen.should_skip_file(p, EN, ignore_forced_override=False) is False
++    monkeypatch.setattr(subgen, "ignore_forced_subtitles", False)
++    assert subgen.should_skip_file(p, EN, ignore_forced_override=True) is True
++    assert subgen.current_skip_reason() == "named_sub"
++
++
++# --- Image subtitles (I) ----------------------------------------------------
++
++def test_i1_image_codec_sets():
++    assert subgen.IMAGE_SUBTITLE_CODECS == frozenset({
++        "hdmv_pgs_subtitle", "pgssub", "dvd_subtitle", "dvdsub", "dvb_subtitle", "dvbsub", "xsub",
++    })
++    assert subgen.IMAGE_SUBTITLE_EXTENSIONS == frozenset({".idx", ".pgs"})
++    for name in ("hdmv_pgs_subtitle", "pgssub", "dvd_subtitle", "dvdsub", "dvb_subtitle", "dvbsub", "xsub"):
++        assert subgen.is_image_subtitle_codec(name) is True
++    assert subgen.is_image_subtitle_codec("HDMV_PGS_SUBTITLE") is True
++    assert subgen.is_image_subtitle_codec(" pgssub ") is True
++    for name in ("subrip", "ass", "mov_text", "dvb_teletext", "eia_608", "", None):
++        assert subgen.is_image_subtitle_codec(name) is False
++
++
++def test_i2_image_file_detection(tmp_path):
++    for name in ("a.idx", "a.pgs", "a.PGS"):
++        (tmp_path / name).touch()
++        assert subgen.is_image_subtitle_file(str(tmp_path / name)) is True
++    (tmp_path / "b.idx").touch()
++    (tmp_path / "b.sub").touch()
++    assert subgen.is_image_subtitle_file(str(tmp_path / "b.sub")) is True
++    (tmp_path / "c.IDX").touch()
++    (tmp_path / "c.sub").touch()
++    assert subgen.is_image_subtitle_file(str(tmp_path / "c.sub")) is True
++    (tmp_path / "d.sub").touch()
++    assert subgen.is_image_subtitle_file(str(tmp_path / "d.sub")) is False
++    (tmp_path / "e.srt").touch()
++    assert subgen.is_image_subtitle_file(str(tmp_path / "e.srt")) is False
++
++
++def test_i3_internal_image_tracks(rig, monkeypatch):
++    for codec in ("hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"):
++        name = f"{codec}.mkv"
++        p = rig.media(name, streams=[_audio("eng"), _sub("eng", codec=codec)])
++        assert subgen.has_internal_subtitle_in_language(p, EN) is True
++        monkeypatch.setattr(subgen, "ignore_image_subtitles", True)
++        assert subgen.has_internal_subtitle_in_language(p, EN) is False
++        monkeypatch.setattr(subgen, "ignore_image_subtitles", False)
++    p = rig.media("mixed.mkv", streams=[_audio("eng"), _sub("eng", codec="hdmv_pgs_subtitle"),
++                                        _sub("eng", index=2)])
++    monkeypatch.setattr(subgen, "ignore_image_subtitles", True)
++    assert subgen.has_internal_subtitle_in_language(p, EN) is True
++
++
++def test_i4_external_image_sidecars(rig, monkeypatch):
++    p = rig.media(sidecars=["a.en.idx", "a.en.sub"])
++    assert subgen.has_external_subtitle_in_language(p, EN) is True
++    monkeypatch.setattr(subgen, "ignore_image_subtitles", True)
++    assert subgen.has_external_subtitle_in_language(p, EN) is False
++    assert subgen.has_external_subtitle_in_language(rig.media("b.mkv", sidecars=["b.en.sub"]), EN) is True
++    assert subgen.has_external_subtitle_in_language(rig.media("c.mkv", sidecars=["c.en.pgs"]), EN) is False
++    assert subgen.has_external_subtitle_in_language(
++        rig.media("d.mkv", sidecars=["d.en.idx", "d.en.sub", "d.en.srt"]), EN) is True
++
++
++def test_i5_subfolder_image(rig, monkeypatch):
++    p = rig.media(sidecars=["Subs/a.en.idx", "Subs/a.en.sub"])
++    assert subgen.has_external_subtitle_in_language(p, EN) is True
++    monkeypatch.setattr(subgen, "ignore_image_subtitles", True)
++    assert subgen.has_external_subtitle_in_language(p, EN) is False
++
++
++def test_i6_none_target_image(rig, monkeypatch):
++    p = rig.media(sidecars=["a.idx", "a.sub"])
++    assert subgen.has_external_subtitle_in_language(p, NONE) is True
++    monkeypatch.setattr(subgen, "ignore_image_subtitles", True)
++    assert subgen.has_external_subtitle_in_language(p, NONE) is False
++
++
++def test_i7_skip_internal_image(rig, monkeypatch):
++    p = rig.media(streams=[_audio("eng"), _sub("eng", codec="hdmv_pgs_subtitle")])
++    assert subgen.should_skip_file(p, EN) is True
++    assert subgen.current_skip_reason() == "internal_sub"
++    monkeypatch.setattr(subgen, "ignore_image_subtitles", True)
++    assert subgen.should_skip_file(p, EN) is False
++    assert subgen.current_skip_reason() is None
++
++
++def test_i8_skip_check5a_image(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", False)
++    monkeypatch.setattr(subgen, "skip_if_internal_sub_language", EN)
++    p = rig.media(streams=[_audio("eng"), _sub("eng", codec="hdmv_pgs_subtitle")])
++    assert subgen.should_skip_file(p, FR) is True
++    assert subgen.current_skip_reason() == "internal_sub_configured"
++    monkeypatch.setattr(subgen, "ignore_image_subtitles", True)
++    assert subgen.should_skip_file(p, FR) is False
++
++
++def test_i9_get_subtitle_languages_unchanged(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "ignore_image_subtitles", True)
++    p = rig.media(streams=[_audio("eng"), _sub("eng", codec="hdmv_pgs_subtitle")])
++    assert subgen.get_subtitle_languages(p) == [EN]
++
++
++# --- Skip reasons (R) -------------------------------------------------------
++
++def test_r1_skip_reason_set():
++    assert subgen.SKIP_REASONS == frozenset({
++        "lrc_exists",
++        "unknown_language",
++        "unknown_language_has_subs",
++        "no_preferred_audio",
++        "audio_lang",
++        "internal_sub",
++        "external_sub",
++        "named_sub",
++        "output_exists",
++        "internal_sub_configured",
++        "skip_sub_language",
++    })
++
++
++def test_r2_lrc_exists(rig):
++    mp3 = rig.media("s.mp3", sidecars=["s.lrc"])
++    assert subgen.should_skip_file(mp3, EN) is True
++    assert subgen.current_skip_reason() == "lrc_exists"
++
++
++def test_r3_unknown_language(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "skip_unknown_language", True)
++    assert subgen.should_skip_file(rig.media(), NONE) is True
++    assert subgen.current_skip_reason() == "unknown_language"
++
++
++def test_r4_unknown_language_has_subs(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "skip_if_no_audio_language_but_subtitles_exist", True)
++    p = rig.media(streams=[_audio(), _sub("eng")])
++    assert subgen.should_skip_file(p, NONE) is True
++    assert subgen.current_skip_reason() == "unknown_language_has_subs"
++
++
++def test_r5_no_preferred_audio(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "limit_to_preferred_audio_languages", True)
++    assert subgen.should_skip_file(rig.media(), FR, audio_langs=[FR]) is True
++    assert subgen.current_skip_reason() == "no_preferred_audio"
++
++
++def test_r6_audio_lang(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "skip_audio_languages", [EN])
++    assert subgen.should_skip_file(rig.media(), FR, audio_langs=[EN]) is True
++    assert subgen.current_skip_reason() == "audio_lang"
++
++
++def test_r7_internal_sub(rig):
++    p = rig.media(streams=[_audio("eng"), _sub("eng")])
++    assert subgen.should_skip_file(p, EN) is True
++    assert subgen.current_skip_reason() == "internal_sub"
++
++
++def test_r8_external_sub(rig):
++    p = rig.media(sidecars=["a.en.srt"])
++    assert subgen.should_skip_file(p, EN) is True
++    assert subgen.current_skip_reason() == "external_sub"
++
++
++def test_r9_internal_wins_over_external(rig):
++    p = rig.media(streams=[_audio("eng"), _sub("eng")], sidecars=["a.en.srt"])
++    assert subgen.should_skip_file(p, EN) is True
++    assert subgen.current_skip_reason() == "internal_sub"
++
++
++def test_r10_named_sub_check4b(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "subtitle_language_name", "es")
++    p = rig.media(sidecars=["a.es.srt"])
++    assert subgen.should_skip_file(p, EN) is True
++    assert subgen.current_skip_reason() == "named_sub"
++
++
++def test_r11_output_exists(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "subtitle_exists_in_language", lambda *a, **k: False)
++    p = rig.media(sidecars=["a.subgen.medium.eng.srt"])
++    assert subgen.should_skip_file(p, EN) is True
++    assert subgen.current_skip_reason() == "output_exists"
++
++
++def test_r12_internal_sub_configured(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", False)
++    monkeypatch.setattr(subgen, "skip_if_internal_sub_language", EN)
++    p = rig.media(streams=[_audio("eng"), _sub("eng")])
++    assert subgen.should_skip_file(p, FR) is True
++    assert subgen.current_skip_reason() == "internal_sub_configured"
++
++
++def test_r13_skip_sub_language(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", False)
++    monkeypatch.setattr(subgen, "skip_subtitle_languages", [EN])
++    p = rig.media(streams=[_audio("eng"), _sub("eng")])
++    assert subgen.should_skip_file(p, FR) is True
++    assert subgen.current_skip_reason() == "skip_sub_language"
++
++
++def test_r14_named_sub_check6(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "skip_if_target_subtitle_exists", False)
++    monkeypatch.setattr(subgen, "skip_if_external_sub_exists", True)
++    monkeypatch.setattr(subgen, "subtitle_language_name", "es")
++    p = rig.media(sidecars=["a.es.srt"])
++    assert subgen.should_skip_file(p, EN) is True
++    assert subgen.current_skip_reason() == "named_sub"
++
++
++def test_r15_reason_cleared(rig):
++    p = rig.media(sidecars=["a.en.srt"])
++    q = rig.media("b.mkv")
++    assert subgen.should_skip_file(p, EN) is True
++    assert subgen.current_skip_reason() == "external_sub"
++    assert subgen.should_skip_file(q, EN) is False
++    assert subgen.current_skip_reason() is None
++
++
++def test_r16_only_match_subgen_subtitles(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "only_match_subgen_subtitles", True)
++    p = rig.media(streams=[_audio("eng"), _sub("eng")], sidecars=["a.subgen.en.srt"])
++    assert subgen.should_skip_file(p, EN) is True
++    assert subgen.current_skip_reason() == "external_sub"
++
++
++# --- gen_subtitles_queue (Q) ------------------------------------------------
++
++def test_q1_plain_task_keys(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "should_skip_file", lambda path, lang, audio_langs=None: False)
++    p = rig.media()
++    assert subgen.gen_subtitles_queue(p, "transcribe") is True
++    assert set(_take(rig.q)) == {"path", "transcribe_or_translate", "force_language", "audio_tracks"}
++
++
++def test_q2_skip_options_forwarded(rig, monkeypatch):
++    calls = _record_skip_calls(monkeypatch)
++    a = rig.media("a.mkv")
++    b = rig.media("b.mkv")
++    c = rig.media("c.mkv")
++    d = rig.media("d.mkv")
++    e = rig.media("e.mkv")
++    f = rig.media("f.mkv")
++    subgen.gen_subtitles_queue(a, "transcribe")
++    subgen.gen_subtitles_queue(b, "transcribe", ignore_forced_override=False)
++    subgen.gen_subtitles_queue(c, "transcribe", ignore_forced_override=True)
++    subgen.gen_subtitles_queue(d, "transcribe", bypass_skip=True)
++    subgen.gen_subtitles_queue(e, "translate", ignore_forced_override=True, bypass_skip=True)
++    assert [call[3] for call in calls] == [
++        {},
++        {"ignore_forced_override": False},
++        {"ignore_forced_override": True},
++        {"bypass_skip": True},
++        {"ignore_forced_override": True, "bypass_skip": True, "task": "translate"},
++    ]
++    monkeypatch.setattr(subgen, "transcribe_or_translate", "translate")
++    subgen.gen_subtitles_queue(f, "translate")
++    assert calls[-1][3] == {}
++
++
++def test_q3_audio_override_unskips(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "skip_audio_languages", [EN])
++    p = rig.media()
++    assert subgen.gen_subtitles_queue(p, "transcribe") is False
++    assert subgen.current_skip_reason() == "audio_lang"
++    assert subgen.gen_subtitles_queue(p, "transcribe", audio_language_override=FR) is True
++    assert _take(rig.q)["force_language"] is FR
++
++
++def test_q4_audio_override_skips(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "skip_audio_languages", [EN])
++    p = rig.media(streams=[_audio("fre")])
++    assert subgen.gen_subtitles_queue(p, "transcribe", audio_language_override=EN) is False
++    assert subgen.current_skip_reason() == "audio_lang"
++
++
++def test_q5_override_and_forced_language(rig, monkeypatch):
++    calls = _record_skip_calls(monkeypatch)
++    p = rig.media()
++    assert subgen.gen_subtitles_queue(p, "transcribe", JA, audio_language_override=FR) is True
++    assert calls[0][1] is JA
++    assert calls[0][2] == [FR]
++    assert _take(rig.q)["force_language"] is JA
++
++
++def test_q6_override_over_preferred(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "limit_to_preferred_audio_languages", True)
++    p = rig.media(streams=[_audio("fre")])
++    assert subgen.gen_subtitles_queue(p, "transcribe") is False
++    assert subgen.current_skip_reason() == "no_preferred_audio"
++    assert subgen.gen_subtitles_queue(p, "transcribe", audio_language_override=EN) is True
++
++
++def test_q7_none_override(rig, monkeypatch):
++    calls = _record_skip_calls(monkeypatch)
++    p = rig.media()
++    assert subgen.gen_subtitles_queue(p, "transcribe", audio_language_override=NONE) is True
++    assert calls[0][2] == [NONE]
++    assert calls[0][1] is EN
++
++
++def test_q8_kwargs_override(rig):
++    p = rig.media()
++    assert subgen.gen_subtitles_queue(
++        p, "transcribe", audio_language_override=FR, ignore_forced_override=True,
++        bypass_skip=True, kwargs_override={"beam_size": 2},
++    ) is True
++    task = _take(rig.q)
++    assert task["kwargs_override"] == {"beam_size": 2}
++    assert set(task) == {"path", "transcribe_or_translate", "force_language", "audio_tracks", "kwargs_override"}
++
++
++def test_q9_bypass_skip_active(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "skip_audio_languages", [EN])
++    p = rig.media(streams=[_audio("eng"), _sub("eng")])
++    assert subgen.gen_subtitles_queue(p, "transcribe") is False
++    assert subgen.gen_subtitles_queue(p, "transcribe", bypass_skip=True) is True
++    assert rig.q.is_active(p) is True
++
++
++def test_q10_forced_override_queue(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "ignore_forced_subtitles", False)
++    p = rig.media(streams=[_audio("eng"), _sub("eng", forced=True)])
++    assert subgen.gen_subtitles_queue(p, "transcribe") is False
++    assert subgen.current_skip_reason() == "internal_sub"
++    assert subgen.gen_subtitles_queue(p, "transcribe", ignore_forced_override=True) is True
++
++
++def test_q11_detect_task_carries_task(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "should_whisper_detect_audio_language", True)
++    p = rig.media(streams=[_audio()])
++    assert subgen.gen_subtitles_queue(p, "translate", plex_item_id="7") is True
++    assert _take(rig.q) == {"path": p, "type": "detect_language",
++                            "transcribe_or_translate": "translate", "plex_item_id": "7"}
++
++
++def test_q12_queue_translate_sidecar(rig, monkeypatch):
++    p = rig.media(streams=[_audio("fre")], sidecars=["a.en.srt"])
++    q = rig.media("b.mkv", streams=[_audio("fre")], sidecars=["b.en.srt"])
++    monkeypatch.setattr(subgen, "preferred_audio_languages", [FR])
++    assert subgen.gen_subtitles_queue(p, "transcribe") is True
++    assert subgen.gen_subtitles_queue(q, "translate") is False
++    assert subgen.current_skip_reason() == "external_sub"
++
++
++def test_q13_override_beats_force_detected(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "force_detected_language_to", JA)
++    p = rig.media()
++    assert subgen.gen_subtitles_queue(p, "transcribe", audio_language_override=FR) is True
++    assert _take(rig.q)["force_language"] is FR
++    b = rig.media("b.mkv")
++    assert subgen.gen_subtitles_queue(b, "transcribe") is True
++    assert _take(rig.q)["force_language"] is JA
++
++
++# --- /queue (G) -------------------------------------------------------------
++
++def test_g1_capabilities_values(rig):
++    caps = rig.client.get("/queue").json()["capabilities"]
++    assert caps["skip_audio_languages"] == []
++    assert caps["transcribe_or_translate"] == "transcribe"
++    assert caps["subtitle_language_name"] == ""
++    assert caps["ignore_forced_subtitles"] is True
++    assert caps["ignore_image_subtitles"] is False
++
++
++def test_g2_capabilities_reflect_settings(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "skip_audio_languages", [EN, JA, NONE])
++    monkeypatch.setattr(subgen, "transcribe_or_translate", "translate")
++    monkeypatch.setattr(subgen, "subtitle_language_name", "es")
++    monkeypatch.setattr(subgen, "ignore_forced_subtitles", 0)
++    monkeypatch.setattr(subgen, "ignore_image_subtitles", 1)
++    caps = rig.client.get("/queue").json()["capabilities"]
++    assert caps["skip_audio_languages"] == ["en", "ja"]
++    assert caps["transcribe_or_translate"] == "translate"
++    assert caps["subtitle_language_name"] == "es"
++    assert caps["ignore_forced_subtitles"] is False
++    assert caps["ignore_image_subtitles"] is True
++    monkeypatch.setattr(subgen, "subtitle_language_name", None)
++    caps = rig.client.get("/queue").json()["capabilities"]
++    assert caps["subtitle_language_name"] == ""

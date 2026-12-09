@@ -1,6 +1,6 @@
 # subarr-subgen — patched McCloudS/subgen image.
 #
-# Layer structure mirrors upstream's Dockerfile (apt + torch + pip in separate
+# Layer structure mirrors upstream's Dockerfile (apt + pip in separate
 # layers for cache efficiency). NOTE: this image bumps the CUDA base to 12.8
 # (upstream is still on 12.3) — see the FROM line. Build context is build/,
 # which scripts/build.sh produces by:
@@ -25,9 +25,9 @@
 # flavour also bundles cuBLAS + cuDNN at the matching version (the old -base
 # relied on whatever cuBLAS happened to be present). Kept on ubuntu22.04
 # (python3.10) to minimise the blast radius.
-# [#27] 12.8 -> 12.9: the torch fix for CVE-2025-3000 (torch 2.13) is only
-# published on the cu129 index and up; cu128 stops at 2.11. The base CUDA
-# version must match the wheel index (tests/test_dockerfile_layers.py).
+# [#27] 12.8 -> 12.9 was made for torch's cu129 wheels. The image no longer
+# ships torch (see NO TORCH below); the base stays at 12.9.1 because that is
+# the cuBLAS and cuDNN pair the GPU checks ran on.
 FROM nvidia/cuda:12.9.1-cudnn-runtime-ubuntu22.04
 
 # [#63] LAYER ORDER IS A DOWNLOAD-SIZE DECISION. Every layer below a changed
@@ -35,42 +35,26 @@ FROM nvidia/cuda:12.9.1-cudnn-runtime-ubuntu22.04
 # release tag was declared at the top of this file, so every release rebuilt
 # apt and the 4 GB torch layer and users re-downloaded ~4.4 GB for a one-line
 # patch (measured on GHCR: r8->r9 and r9->r10 both). Order is now: stable and
-# heavy first (packages, pinned torch, requirements), the per-build security
+# heavy first (packages, requirements), the per-build security
 # upgrade in its own small layer, app files, and release metadata LAST.
 # tests/test_dockerfile_layers.py locks this.
 
 # Apt packages — installed, NOT upgraded here. The upgrade lives in its own
-# later layer so refreshing security patches never rebuilds torch.
+# later layer so refreshing security patches never rebuilds the package layers.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg python3 python3-pip curl gosu tzdata
 
-# Torch — 4 GB and rarely changes. PINNED: an unpinned `-U` moved torch silently
-# and produced a new 4 GB blob on every rebuild. Bump deliberately, in its own
-# change, and run scripts/torch-gate.py against the result.
-#
-# [#27] torch 2.13.0 (fixes CVE-2025-3000) with torchaudio 2.11.0, both from
-# cu129. torchaudio's last release is 2.11, so it cannot follow torch's version;
-# it MUST follow torch's CUDA build, or it refuses to import ("compiled with
-# different CUDA versions") and takes stable_whisper and subgen with it.
-# `--no-deps` stops pip resolving torchaudio's own torch pin back to 2.11.
-# Gate run 2026-09-17: resample bit-identical, transcripts identical to r10.
-#
-# setuptools: torch 2.13 requires `setuptools>=77.0.3` (2.11 did not), and the
-# pytorch index only mirrors 78.1.0, which trivy flags HIGH three times over:
-# CVE-2025-47273 in setuptools itself, plus its vendored jaraco.context 5.3.0
-# (CVE-2026-23949) and wheel 0.45.1 (CVE-2026-24049). setuptools 82+ vendors
-# the fixed jaraco.context 6.1.0 and wheel 0.46.3; pin 84.2.1 from PyPI in the
-# same layer so the vulnerable copy never ships.
-RUN --mount=type=cache,target=/root/.cache/pip \
-    python3 -m pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cu129 \
-    && python3 -m pip install --no-deps torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu129 \
-    && python3 -m pip install setuptools==84.2.1
+# NO TORCH (2026-12-08, upstream 2026.12.4). Upstream dropped stable-ts, the only
+# thing here that needed torch and torchaudio, and its requirements no longer
+# list either. cuBLAS and cuDNN come from the cudnn-runtime base above, which is
+# what CTranslate2 loads. Measured on a real GPU, same clip, base model, float16,
+# with and without torch: identical subtitles, the same VRAM loaded and after an
+# unload, image 9.47 GB against 21 GB. The setuptools pin went with it: nothing
+# left in the image needs setuptools.
 
-# App dependencies — only rebuilds when requirements.txt changes. Upstream's
-# requirements do not list torch, and pip's default only-if-needed strategy
-# leaves the pinned torch alone.
+# App dependencies — only rebuilds when requirements.txt changes.
 #
 # [#73] CONSTRAINED. Upstream's requirements.txt is nine bare names with no
 # versions, so this layer used to resolve against whatever PyPI held that day.
@@ -92,16 +76,15 @@ COPY requirements.txt constraints.txt /
 RUN --mount=type=cache,target=/root/.cache/pip \
     python3 -m pip install -U -r /requirements.txt -c /constraints.txt
 
-# [#27] Refuse to build with a torch pair that cannot run subgen. pip does not
-# catch a CUDA-build mismatch, and the requirements step above could in
-# principle move either package. Importing both is the check torchaudio itself
-# performs; the suffix asserts name the cause if it ever fails.
-RUN python3 -c "import torch, torchaudio, stable_whisper, setuptools; \
-v, a, st = torch.__version__, torchaudio.__version__, setuptools.__version__; \
-print('torch', v, 'torchaudio', a, 'stable_whisper', stable_whisper.__version__, 'setuptools', st); \
-assert v.startswith('2.13.0+cu129'), v; \
-assert a.startswith('2.11.0+cu129'), a; \
-assert st == '84.2.1', st"
+# Refuse to build an image that cannot run subgen, or one that grew torch back.
+# A dependency that starts pulling torch would add about 4 GB without a word;
+# the find_spec asserts name it. The imports are the ones subgen needs on the
+# faster-whisper backend.
+RUN python3 -c "import importlib.util as u, faster_whisper, ctranslate2, av; \
+print('faster-whisper', faster_whisper.__version__, 'ctranslate2', ctranslate2.__version__, 'av', av.__version__); \
+assert u.find_spec('torch') is None, 'torch is installed'; \
+assert u.find_spec('torchaudio') is None, 'torchaudio is installed'; \
+assert u.find_spec('stable_whisper') is None, 'stable_whisper is installed'"
 
 # Security upgrade — its own layer, AFTER the heavy ones. `apt-get upgrade`
 # pulls base-image security patches (the cuda:12.8 base shipped gnupg
@@ -110,19 +93,30 @@ assert st == '84.2.1', st"
 # silently stop shipping patches (the subarr GHA-cache lesson). APT_REFRESH is a
 # date passed by every build; the `echo` that REFERENCES it is what makes a new
 # date a cache miss. It looks like dead weight. It is not.
+#
+# pip and everything apt installed with it (setuptools, pkg-resources, wheel,
+# distutils, lib2to3) are purged BY NAME. `--auto-remove` alone is not
+# enough: apt keeps its auto-installed marks in /var/lib/apt/extended_states,
+# and /var/lib/apt is a cache mount shared between builds, so whether jammy's
+# setuptools 59.6.0 and wheel 0.37.1 left with python3-pip depended on what an
+# earlier build had left in the cache (two local builds of the same Dockerfile
+# on 2026-12-08: one image without them, one with). Nothing shadows the apt
+# setuptools now that torch's pip-installed copy is gone, so it must not ship.
+# The python3 check fails a build that still has any of them.
 ARG APT_REFRESH=0
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     echo "apt-refresh=${APT_REFRESH}" \
     && apt-get update && apt-get upgrade -y \
-    && apt-get purge -y --auto-remove python3-pip \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get purge -y --auto-remove python3-pip python3-setuptools python3-wheel python3-pkg-resources python3-distutils python3-lib2to3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -c "import importlib.util as u; left = [n for n in ('pip', 'setuptools', 'pkg_resources', 'wheel') if u.find_spec(n)]; assert not left, left"
 
 WORKDIR /subgen
 
 # App files last — changes here don't bust the layers above.
 # subgen.py is the PATCHED version (apply-patches.sh has already run).
-COPY launcher.py subgen.py language_code.py parakeet_backend.py /subgen/
+COPY launcher.py subgen.py language_code.py /subgen/
 
 RUN mkdir -p /cache && chmod 777 /cache
 
@@ -131,12 +125,10 @@ ENV XDG_CACHE_HOME=/cache \
     MPLCONFIGDIR=/cache/matplotlib \
     PYTHONUNBUFFERED=1
 
-# [r8] Bake the subarr-tuned subtitle segmentation as the default. "v2-strongpad"
-# won the #168 regroup arena (4 audio langs x 6 configs, full files) and held on
-# held-out languages (de/sr): median CPS ~13-15, %>25 CPS ~8-14%, zero sub-0.5s
-# micro-cues. Overridable at runtime — set CUSTOM_REGROUP="" to disable, or to
-# your own DSL. (subgen reads CUSTOM_REGROUP from the environment.)
-ENV CUSTOM_REGROUP="cm_sp=.* /。/?/？_sg=.5_mg=.3++84_p=.3+.7+1.5_sl=42++++++1"
+# The backend is named, never left to upstream's auto-detection, and the
+# on-disk queue file is off.
+ENV TRANSCRIBE_BACKEND=faster-whisper \
+    QUEUE_FILE=""
 
 # [r9] Bake the Phase-1 kwargs research as the image default. These are the
 # hardware-INDEPENDENT anti-failure settings (hallucination/looping fixes,

@@ -1,0 +1,23 @@
+From: adman234 fork <noreply@github.com>
+Subject: [FORK 0002] completion webhook reports the written language
+
+gen_subtitles() passes output_language to send_completion_webhook(), and
+output_language is the SOURCE language even for task=translate, whose
+subtitle is English (upstream already names that file .en.srt). Report the
+language the subtitle is written in.
+
+diff --git a/subgen.py b/subgen.py
+index a686724..9cf7005 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -3585,7 +3585,9 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
+             segments_to_srt(result.segments, filepath=subtitle_file_path)
+ 
+         # Trigger the downstream webhook
+-        send_completion_webhook(file_path, subtitle_file_path, output_language, transcription_type)
++        # [FORK 0002] report the language the subtitle is WRITTEN in: English for a translate.
++        written_language = LanguageCode.ENGLISH if transcription_type == 'translate' else output_language
++        send_completion_webhook(file_path, subtitle_file_path, written_language, transcription_type)
+ 
+         # Provide the generated subtitle result to any waiting ASR endpoint requests
+         with task_results_lock:

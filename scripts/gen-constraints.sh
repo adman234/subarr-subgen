@@ -21,10 +21,11 @@ if [[ -z "$IMG" ]]; then
 fi
 
 # pip is purged from the shipped image, so importlib.metadata does the reading.
-# Ranking by sys.path matters: setuptools is installed TWICE (apt 59.6.0 under
-# /usr/lib, pip 84.0.0 under /usr/local) and only the /usr/local copy imports.
-# Taking whatever importlib.metadata yields last picks the shadowed one and
-# would pin the vulnerable version the Dockerfile exists to avoid.
+# Ranking by sys.path matters whenever a package is installed twice (an apt copy
+# under /usr/lib shadowed by a pip copy under /usr/local): only the first one on
+# sys.path imports, and taking whatever importlib.metadata yields last would pin
+# the shadowed one. Up to r22 that was setuptools (apt 59.6.0, pip 84.0.0); the
+# image now ships neither.
 docker run --rm --entrypoint python3 "$IMG" -c '
 import sys
 from importlib.metadata import distributions

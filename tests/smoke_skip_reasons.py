@@ -1,6 +1,6 @@
 """Runtime smoke for the per-file skip reason contract (patch 0065, coaxk/subarr#669).
 
-Run INSIDE the built image (the patched tree needs torch, faster_whisper, av...),
+Run INSIDE the built image (the patched tree needs faster_whisper, av...),
 with the PATCHED upstream tree mounted:
 
     docker run --rm -v "$PWD/upstream:/work:ro" -v "$PWD/tests:/smoke:ro" \
@@ -246,7 +246,9 @@ KEEP = object()
 
 def batch(results):
     """Walk a temp dir of len(results) files; each fake gen_subtitles_queue call
-    plays one (return value, reason) pair."""
+    plays one (outcome, reason) pair. Since the 2026.12 port the queue function
+    returns a bool and names its outcome through the _queue_outcome ContextVar;
+    transcribe_existing counts from that, so the double does the same."""
     root = tempfile.mkdtemp()
     for i in range(len(results)):
         open(os.path.join(root, f"{i}.mkv"), "w").close()
@@ -256,7 +258,8 @@ def batch(results):
         ret, reason = next(plays)
         if reason is not KEEP:  # KEEP = a path that never reached should_skip_file
             subgen._skip_reason.set(reason)
-        return ret
+        subgen._queue_outcome.set(ret)
+        return ret in ("queued", "detect_pending")
 
     orig = (subgen.gen_subtitles_queue, subgen.monitor, subgen.path_mapping)
     subgen.gen_subtitles_queue, subgen.monitor, subgen.path_mapping = (
@@ -306,6 +309,23 @@ try:
         "/batch a later skip does not inherit the previous reason",
         counts.get("skip_reasons") == {"internal_sub": 1, "unknown": 1},
         repr(counts.get("skip_reasons")),
+    )
+    # The outcome comes from the ContextVar, not from the bool: a file that is
+    # already queued or has no audio is NOT a skip and carries no skip reason.
+    counts = batch(
+        [("no_audio", None), ("already_active", None), ("detect_pending", None)]
+    )
+    check(
+        "/batch counts each outcome under its own key, not as a skip",
+        (
+            counts.get("no_audio"),
+            counts.get("already_in_queue"),
+            counts.get("pending_language_detect"),
+            counts.get("skipped"),
+            counts.get("skip_reasons"),
+        )
+        == (1, 1, 1, 0, {}),
+        repr(counts),
     )
 except Exception as e:  # noqa: BLE001
     check("/batch tally", False, f"raised {type(e).__name__}: {e}")

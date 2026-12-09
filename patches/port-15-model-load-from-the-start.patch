@@ -1,0 +1,288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Tue, 8 Dec 2026 18:07:46 +1100
+Subject: [PATCH 15/18] 0002: model_load reads loading from the start of a
+ load; no download line for a name that cannot be downloaded
+
+---
+ subgen.py                                     |  27 ++-
+ .../test_model_load_from_the_start.py         | 194 ++++++++++++++++++
+ tests/subarr_port/test_model_load_state.py    |   3 +-
+ 3 files changed, 216 insertions(+), 8 deletions(-)
+ create mode 100644 tests/subarr_port/test_model_load_from_the_start.py
+
+diff --git a/subgen.py b/subgen.py
+index 4785e81..98b2f94 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -3297,6 +3297,18 @@ def _model_on_disk() -> bool:
+         return False
+ 
+ 
++def _model_downloadable() -> bool:
++    """[PATCH 0002] True when faster-whisper would try to download whisper_model: a name with a
++    slash is a Hugging Face repo id, any other name must be one of its model sizes."""
++    if "/" in whisper_model:
++        return True
++    try:
++        import faster_whisper
++        return whisper_model in faster_whisper.available_models()
++    except Exception:
++        return True
++
++
+ def start_model():
+     global model
+     if transcribe_backend == 'whispercpp':
+@@ -3305,15 +3317,14 @@ def start_model():
+     with model_load_lock:
+         if model is None:
+             logging.debug("Model was purged, need to re-create")
+-            _preload_cuda_libraries()
+-            import faster_whisper
+             # [PATCH 0002] /queue model_load says that a load is running, and whether it downloads first
+-            if _model_on_disk():
+-                _set_model_load_state("loading")
+-            else:
+-                logging.info(f"Model '{whisper_model}' is not in {model_location}: downloading it first, which can take several minutes")
+-                _set_model_load_state("downloading")
++            _set_model_load_state("loading")
+             try:
++                _preload_cuda_libraries()
++                import faster_whisper
++                if not _model_on_disk() and _model_downloadable():
++                    logging.info(f"Model '{whisper_model}' is not in {model_location}: downloading it first, which can take several minutes")
++                    _set_model_load_state("downloading")
+                 model = faster_whisper.WhisperModel(whisper_model, download_root=model_location, device=transcribe_device, cpu_threads=whisper_threads, num_workers=concurrent_transcriptions, compute_type=compute_type)
+             except Exception as e:
+                 _set_model_load_state("failed", str(e)[:300])
+@@ -5135,6 +5146,8 @@ def startup_model_check():
+ def start_startup_model_check():
+     """[PATCH 0002] Run the startup model load on its own thread, so the server answers at once.
+     A job that arrives during the load waits for it in start_model()."""
++    if transcribe_backend != 'whispercpp' and model is None:
++        _set_model_load_state("loading")
+     thread = threading.Thread(target=startup_model_check, name="startup-model-check", daemon=True)
+     thread.start()
+     return thread
+diff --git a/tests/subarr_port/test_model_load_from_the_start.py b/tests/subarr_port/test_model_load_from_the_start.py
+new file mode 100644
+index 0000000..e12845e
+--- /dev/null
++++ b/tests/subarr_port/test_model_load_from_the_start.py
+@@ -0,0 +1,194 @@
++import os, sys
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
++import subgen
++
++import logging
++import threading
++import types
++
++import pytest
++
++IDLE = {"state": "idle", "error": None}
++DOWNLOAD_LINE = "Model 'medium' is not in /models: downloading it first, which can take several minutes"
++
++object.__setattr__(sys.modules["faster_whisper"], "WhisperModel", sys.modules["faster_whisper"].WhisperModel)
++object.__setattr__(sys.modules["faster_whisper"], "available_models", sys.modules["faster_whisper"].available_models)
++
++
++@pytest.fixture
++def load(monkeypatch):
++    ns = types.SimpleNamespace(error=None, on_disk=True, downloadable=True, preload_error=None,
++                               seen=[], preload_seen=[], released=[], down_calls=[])
++    ns.real_downloadable = getattr(subgen, "_model_downloadable", None)
++
++    def preload():
++        ns.preload_seen.append((subgen._model_load_snapshot(), subgen.model_load_lock._is_owned()))
++        if ns.preload_error is not None:
++            raise ns.preload_error
++
++    def whisper_model(*args, **kwargs):
++        ns.seen.append(subgen._model_load_snapshot())
++        if ns.error is not None:
++            raise ns.error
++        return "the model"
++
++    def release(*args):
++        ns.released.append(subgen._model_load_snapshot())
++
++    def downloadable():
++        ns.down_calls.append(1)
++        return ns.downloadable
++
++    monkeypatch.setattr(subgen, "transcribe_backend", "faster-whisper")
++    monkeypatch.setattr(subgen, "model", None)
++    monkeypatch.setattr(subgen, "whisper_model", "medium")
++    monkeypatch.setattr(subgen, "model_location", "/models")
++    monkeypatch.setattr(subgen, "_model_load_state", dict(IDLE))
++    monkeypatch.setattr(subgen, "_preload_cuda_libraries", preload)
++    monkeypatch.setattr(sys.modules["faster_whisper"], "WhisperModel", whisper_model)
++    monkeypatch.setattr(subgen, "release_cuda_pool_after_failed_load", release)
++    monkeypatch.setattr(subgen, "_model_on_disk", lambda: ns.on_disk)
++    monkeypatch.setattr(subgen, "_model_downloadable", downloadable, raising=False)
++    return ns
++
++
++def _messages(caplog, level):
++    return [rec.getMessage() for rec in caplog.records if rec.levelno == level]
++
++
++def test_g1_loading_is_set_before_the_cuda_preload(load):
++    subgen.start_model()
++    assert load.preload_seen == [({"state": "loading", "error": None}, True)]
++    assert subgen._model_load_snapshot() == IDLE
++
++
++def test_g2_a_failed_preload_ends_failed(load):
++    load.preload_error = OSError("no libcudnn")
++    with pytest.raises(OSError, match="no libcudnn"):
++        subgen.start_model()
++    assert subgen._model_load_snapshot() == {"state": "failed", "error": "no libcudnn"}
++    assert load.released == [{"state": "failed", "error": "no libcudnn"}]
++    assert load.seen == []
++    assert subgen.model is None
++
++
++def test_g3_a_good_load_after_a_failed_preload(load):
++    load.preload_error = OSError("no libcudnn")
++    with pytest.raises(OSError):
++        subgen.start_model()
++    load.preload_error = None
++    subgen.start_model()
++    assert subgen._model_load_snapshot() == IDLE
++    assert subgen.model == "the model"
++
++
++def test_g4_a_name_that_cannot_be_downloaded(load, caplog):
++    load.on_disk = False
++    load.downloadable = False
++    load.error = ValueError("Invalid model size 'medium'")
++    with caplog.at_level(logging.INFO):
++        with pytest.raises(ValueError):
++            subgen.start_model()
++    assert load.seen == [{"state": "loading", "error": None}]
++    assert _messages(caplog, logging.INFO) == []
++    assert subgen._model_load_snapshot() == {"state": "failed", "error": "Invalid model size 'medium'"}
++
++
++def test_g5_a_name_that_can_be_downloaded(load, caplog):
++    load.on_disk = False
++    with caplog.at_level(logging.INFO):
++        subgen.start_model()
++    assert load.seen == [{"state": "downloading", "error": None}]
++    assert _messages(caplog, logging.INFO) == [DOWNLOAD_LINE]
++    assert len(load.down_calls) == 1
++
++
++def test_g6_on_disk_never_asks(load):
++    subgen.start_model()
++    assert load.down_calls == []
++    assert load.seen == [{"state": "loading", "error": None}]
++
++
++@pytest.mark.parametrize("whisper_name, models, want", [
++    ("medium", ["tiny", "medium"], True),
++    ("notamodel", ["tiny", "medium"], False),
++    ("", ["tiny", "medium"], False),
++    ("Systran/faster-whisper-tiny", [], True),
++    ("/", [], True),
++])
++def test_g7_the_real_answer(load, monkeypatch, whisper_name, models, want):
++    monkeypatch.setattr(subgen, "whisper_model", whisper_name)
++    monkeypatch.setattr(sys.modules["faster_whisper"], "available_models", lambda: models)
++    assert load.real_downloadable() is want
++
++
++def test_g8_the_list_cannot_be_read(load, monkeypatch):
++    def broken():
++        raise RuntimeError("no list")
++
++    monkeypatch.setattr(sys.modules["faster_whisper"], "available_models", broken)
++    assert load.real_downloadable() is True
++
++
++def test_g9_startup_reads_loading_before_the_thread_has_run(load, monkeypatch):
++    gate = threading.Event()
++
++    def check():
++        gate.wait(10)
++
++    monkeypatch.setattr(subgen, "startup_model_check", check)
++    thread = None
++    try:
++        thread = subgen.start_startup_model_check()
++        assert subgen._model_load_snapshot() == {"state": "loading", "error": None}
++    finally:
++        gate.set()
++        if thread is not None:
++            thread.join(5)
++
++
++@pytest.mark.parametrize("backend, model_value", [
++    ("whispercpp", None),
++    ("faster-whisper", "a model"),
++])
++def test_g10_startup_leaves_idle(load, monkeypatch, backend, model_value):
++    monkeypatch.setattr(subgen, "transcribe_backend", backend)
++    monkeypatch.setattr(subgen, "model", model_value)
++    monkeypatch.setattr(subgen, "startup_model_check", lambda: None)
++    subgen.start_startup_model_check().join(5)
++    assert subgen._model_load_snapshot() == IDLE
++
++
++def test_g11_loading_is_set_before_the_thread_is_started(load, monkeypatch):
++    recorded = []
++
++    class FakeThread:
++        def __init__(self, *args, **kwargs):
++            pass
++
++        def start(self):
++            recorded.append(subgen._model_load_snapshot())
++
++    monkeypatch.setattr(subgen.threading, "Thread", FakeThread)
++    subgen.start_startup_model_check()
++    assert recorded == [{"state": "loading", "error": None}]
++
++
++def test_g12_the_real_startup_load_ends_idle(load, monkeypatch):
++    monkeypatch.setattr(subgen, "clear_vram_on_complete", False)
++    thread = subgen.start_startup_model_check()
++    thread.join(5)
++    assert subgen._model_load_snapshot() == IDLE
++    assert subgen.model == "the model"
++    assert load.preload_seen == [({"state": "loading", "error": None}, True)]
++
++
++def test_g13_a_failed_import_ends_failed(load, monkeypatch):
++    monkeypatch.setitem(sys.modules, "faster_whisper", None)
++    with pytest.raises(ImportError):
++        subgen.start_model()
++    snapshot = subgen._model_load_snapshot()
++    assert snapshot["state"] == "failed"
++    assert isinstance(snapshot["error"], str) and snapshot["error"]
++    assert load.released == [snapshot]
++    assert subgen.model is None
+diff --git a/tests/subarr_port/test_model_load_state.py b/tests/subarr_port/test_model_load_state.py
+index d79b5f5..cc0612f 100644
+--- a/tests/subarr_port/test_model_load_state.py
++++ b/tests/subarr_port/test_model_load_state.py
+@@ -24,7 +24,7 @@ def load(monkeypatch):
+     WhisperModel call, (the model_load snapshot at that moment, whether the load lock was held).
+     Set l.error to make WhisperModel raise it, l.on_disk to answer _model_on_disk, l.release_error
+     to make the CUDA pool release raise. l.real_on_disk is the unstubbed _model_on_disk."""
+-    l = types.SimpleNamespace(error=None, on_disk=True, release_error=None, seen=[], disk_calls=[], released=[])
++    l = types.SimpleNamespace(error=None, on_disk=True, downloadable=True, release_error=None, seen=[], disk_calls=[], released=[])
+     l.real_on_disk = subgen._model_on_disk
+ 
+     def whisper_model(*args, **kwargs):
+@@ -50,6 +50,7 @@ def load(monkeypatch):
+     monkeypatch.setattr(sys.modules["faster_whisper"], "WhisperModel", whisper_model)
+     monkeypatch.setattr(subgen, "release_cuda_pool_after_failed_load", release)
+     monkeypatch.setattr(subgen, "_model_on_disk", on_disk)
++    monkeypatch.setattr(subgen, "_model_downloadable", lambda: l.downloadable)
+     monkeypatch.setattr(subgen, "_model_load_state", dict(IDLE))
+     l.queue = lambda: fastapi.testclient.TestClient(subgen.app).get("/queue").json()
+     return l

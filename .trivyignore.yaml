@@ -8,11 +8,11 @@
 # 3.10-compatible release (4.1.0) is still inside the vulnerable range, so the
 # fix cannot be installed until the base moves to Python 3.11+.
 #
-# Measured on 2026-12-09 in ghcr.io/adman234/subarr-subgen:latest (filelock
-# 3.32.3, Python 3.10.12) by walking every .py file in dist-packages outside
-# filelock itself:
-#   - only torch (torch/utils/_filelock.py, torch/_inductor/*) and
-#     huggingface_hub (utils/_fixes.py) import filelock;
+# Re-measured on 2026-12-09 in the image built from the 2026.12.4 port with the
+# fork layer (no torch, filelock 3.32.3, Python 3.10.12, onnx-asr 0.12.0) by
+# walking every .py file in dist-packages outside filelock itself:
+#   - only huggingface_hub (utils/_fixes.py) imports filelock; torch is gone
+#     and onnx-asr does not use it;
 #   - the only names imported are FileLock, BaseFileLock, SoftFileLock and
 #     Timeout. huggingface_hub's WeakFileLock uses SoftFileLock only as a
 #     fallback on a filesystem without flock;
@@ -21,8 +21,8 @@
 #     SoftFileLease or any Async*FileLock.
 # The locks that are taken live in the container's own cache and model
 # directories (HF_HOME=/cache/huggingface, MODEL_PATH), which no other local
-# account writes to.
-# Re-check all of these when the 2026.12.4 port lands (new image, no torch).
+# account writes to. All 27 entries below still apply; re-check them when the
+# base moves to Python 3.11+ or filelock's pin changes.
 
 x-filelock-purls: &filelock_purls
   - "pkg:pypi/filelock@3.32.3"
@@ -34,7 +34,7 @@ x-statements:
     AsyncReadWriteLock, SoftReadWriteLock, AsyncSoftReadWriteLock,
     StrictSoftFileLock or an async lock). Measured 2026-12-09: the only
     filelock names imported in the image are FileLock, BaseFileLock,
-    SoftFileLock and Timeout (torch, huggingface_hub). Fix needs filelock
+    SoftFileLock and Timeout (huggingface_hub only). Fix needs filelock
     4.3.0, which requires Python >= 3.11; the image is Python 3.10.
   - &windows_only >-
     Not affected: vulnerable code not in execute path. The flaw needs Windows
@@ -45,7 +45,7 @@ x-statements:
     Not affected: vulnerable code cannot be controlled by adversary. The flaw
     needs another local account (or a process in another PID namespace) that
     shares the lock directory. In the image, FileLock and the SoftFileLock
-    fallback are taken only by torch and huggingface_hub on the container's
+    fallback are taken only by huggingface_hub on the container's
     own cache and model directories, used by the subgen process alone, not a
     shared sticky directory such as /tmp. Fix needs filelock 4.3.0, which
     requires Python >= 3.11; the image is Python 3.10.
@@ -58,10 +58,11 @@ vulnerabilities:
       Not affected: vulnerable code not in execute path. The flaw is in
       filelock's SQLite-backed ReadWriteLock (the lock database is reopened by
       name, so a planted symlink or journal file redirects writes). Measured
-      in the r17 image on 2026-10-29 and again in the fork's :latest image on
-      2026-12-09: the only filelock names imported anywhere in site-packages
-      are FileLock, BaseFileLock, SoftFileLock and Timeout (huggingface_hub,
-      torch); nothing imports ReadWriteLock. The fix cannot be installed
+      in the r17 image on 2026-10-29, again on 2026-12-08 in upstream's
+      2026.12.4 port image (no torch), and on 2026-12-09 in the fork's port
+      image: the only package outside filelock that imports it is
+      huggingface_hub, the only names it imports are FileLock, BaseFileLock,
+      SoftFileLock and Timeout, and nothing names ReadWriteLock. The fix cannot be installed
       here: every patched release (>= 4.2.1) requires Python >= 3.11 and the
       image is jammy with Python 3.10, while the last 3.10-compatible release
       (4.1.0) is still inside the vulnerable range. Removed by the base-image

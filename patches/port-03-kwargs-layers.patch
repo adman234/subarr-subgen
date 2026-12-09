@@ -1,0 +1,819 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Mon, 7 Dec 2026 22:50:17 +1100
+Subject: [PATCH 03/18] 0014: kwargs layers (JSON parse, per-language, curated
+ prompts, safe-decode, per-request seam)
+
+---
+ subgen.py                                | 137 +++++-
+ tests/subarr_port/test_kwargs_layers.py  | 571 +++++++++++++++++++++++
+ tests/subarr_port/test_queue_contract.py |   4 +-
+ 3 files changed, 690 insertions(+), 22 deletions(-)
+ create mode 100644 tests/subarr_port/test_kwargs_layers.py
+
+diff --git a/subgen.py b/subgen.py
+index b69e820..c0fe153 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -265,12 +265,90 @@ show_in_subname_subgen = convert_to_bool(os.getenv('SHOW_IN_SUBNAME_SUBGEN', Tru
+ show_in_subname_model = convert_to_bool(os.getenv('SHOW_IN_SUBNAME_MODEL', True))
+ 
+ # Advanced Configuration
+-try:
+-    kwargs = ast.literal_eval(os.getenv('SUBGEN_KWARGS', '{}') or '{}')
+-except ValueError:
+-    kwargs = {}
+-    logging.info("kwargs (SUBGEN_KWARGS) is an invalid dictionary, defaulting to empty '{}'")
+-    
++# [PATCH 0020] SUBGEN_KWARGS is written as JSON in compose (true/false/null). Parse JSON first,
++# then a Python literal for back-compat. Anything else, or a value that is not a dict, is
++# ignored with a warning. The warning goes through the root logger object: the module-level
++# logging.warning() would install a default handler and turn the later basicConfig into a no-op.
++def _parse_kwargs_env(raw, name='SUBGEN_KWARGS'):
++    text = (raw or '').strip() or '{}'
++    parsed = None
++    try:
++        parsed = json.loads(text)
++    except (ValueError, TypeError):
++        try:
++            parsed = ast.literal_eval(text)
++        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
++            parsed = None
++    if not isinstance(parsed, dict):
++        logging.getLogger().warning("%s is not a JSON object or a Python dict literal; ignoring it. Value was: %r", name, text[:200])
++        return {}
++    return parsed
++
++
++# [PATCH 0001] Per-language kwargs from SUBGEN_KWARGS_LANG_<CODE>, keyed by lower-case code.
++def _load_language_kwargs(environ):
++    loaded = {}
++    for env_name, env_value in sorted(environ.items()):
++        if not env_name.startswith('SUBGEN_KWARGS_LANG_'):
++            continue
++        code = env_name[len('SUBGEN_KWARGS_LANG_'):].strip().lower()
++        if not code:
++            continue
++        parsed = _parse_kwargs_env(env_value, env_name)
++        if parsed:
++            loaded[code] = parsed
++    return loaded
++
++
++# [PATCH 0012] Curated per-language initial_prompt. Whisper drops punctuation unless the prompt
++# shows it some. A user's own initial_prompt always wins: one set for a language keeps that
++# language, and one set globally in SUBGEN_KWARGS switches the curated prompts off altogether.
++# Opt out: SUBARR_SUBGEN_DEFAULT_PROMPTS=false
++DEFAULT_LANGUAGE_PROMPTS = {
++    'en': "Hello, how are you? I'm fine, thanks. Where are you going? Let's go.",
++    'ja': "こんにちは、お元気ですか？はい、元気です。どこへ行きますか？",
++    'es': "Hola, ¿cómo estás? Estoy bien, gracias. ¿Adónde vas? ¡Vamos!",
++    'fr': "Bonjour, comment allez-vous ? Je vais bien, merci. Où allez-vous ?",
++    'de': "Hallo, wie geht es Ihnen? Mir geht es gut, danke. Wohin gehen Sie?",
++    'it': "Ciao, come stai? Sto bene, grazie. Dove vai? Andiamo!",
++    'pt': "Olá, como vai? Estou bem, obrigado. Para onde vai? Vamos!",
++    'ko': "안녕하세요, 어떻게 지내세요? 잘 지내요. 어디 가세요?",
++    'zh': "你好，你怎么样？我很好，谢谢。你去哪里？我们走吧。",
++    'nl': "Hallo, hoe gaat het? Het gaat goed, dank je. Waar ga je heen?",
++    'ru': "Здравствуйте, как дела? Хорошо, спасибо. Куда вы идёте?",
++    'ar': "مرحباً، كيف حالك؟ أنا بخير، شكراً. إلى أين تذهب؟",
++}
++
++
++def _merge_default_prompts(lang_kwargs):
++    merged = {code: dict(values) for code, values in lang_kwargs.items()}
++    for code, prompt in DEFAULT_LANGUAGE_PROMPTS.items():
++        merged.setdefault(code, {}).setdefault('initial_prompt', prompt)
++    return merged
++
++
++# [PATCH 0013] Safe-decode preset. Fills these keys into the global kwargs when the operator
++# has not set them. Opt in: SUBARR_SUBGEN_SAFE_DECODE=true
++SAFE_DECODE_KWARGS = {
++    'condition_on_previous_text': False,
++    'no_speech_threshold': 0.6,
++    'compression_ratio_threshold': 2.4,
++}
++
++
++def _apply_safe_decode(global_kwargs):
++    merged = dict(SAFE_DECODE_KWARGS)
++    merged.update(global_kwargs)
++    return merged
++
++
++kwargs = _parse_kwargs_env(os.getenv('SUBGEN_KWARGS', '{}'))
++language_specific_kwargs = _load_language_kwargs(os.environ)
++if convert_to_bool(os.getenv('SUBARR_SUBGEN_DEFAULT_PROMPTS', True)) and 'initial_prompt' not in kwargs:
++    language_specific_kwargs = _merge_default_prompts(language_specific_kwargs)
++if convert_to_bool(os.getenv('SUBARR_SUBGEN_SAFE_DECODE', False)):
++    kwargs = _apply_safe_decode(kwargs)
++
+ if transcribe_device == "gpu":
+     transcribe_device = "cuda"
+ 
+@@ -528,7 +606,7 @@ def transcription_worker():
+             elif task_type == "asr":
+                 asr_task_worker(task)
+             else: # transcribe
+-                gen_subtitles(task['path'], task['transcribe_or_translate'], task['force_language'], audio_tracks=task.get('audio_tracks'))
++                gen_subtitles(task['path'], task['transcribe_or_translate'], task['force_language'], audio_tracks=task.get('audio_tracks'), kwargs_override=task.get('kwargs_override'))
+                 
+                 # --- METADATA REFRESH LOGIC ---
+                 if 'plex_item_id' in task:
+@@ -1161,6 +1239,26 @@ def wav_bytes_to_numpy(audio_bytes: bytes) -> np.ndarray:
+ 
+ # Kwargs that are stable-ts-specific and must not be forwarded to faster-whisper
+ _STABLE_TS_KWARGS = frozenset({'regroup', 'input_sr', 'progress_callback'})
++# [PATCH 0014] Knobs that were valid under stable-ts at the old pin and that faster-whisper rejects.
++_SUBARR_DROPPED_KWARGS = _STABLE_TS_KWARGS | frozenset({'suppress_silence', 'denoiser', 'vad_threshold', 'min_word_dur'})
++_subarr_warned_kwargs = set()
++
++def _subarr_fw_call(base, language_code=None, kwargs_override=None):
++    """The kwargs for model.transcribe. Later layers win: the call site's defaults, global
++    SUBGEN_KWARGS, SUBGEN_KWARGS_LANG_<CODE> for this language, then the per-request dict."""
++    call = dict(base)
++    call.update(kwargs)
++    code = str(language_code).strip().lower() if language_code else ''
++    if code:
++        call.update(language_specific_kwargs.get(code) or {})
++    if isinstance(kwargs_override, dict):
++        call.update(kwargs_override)
++    for key in [k for k in call if k in _SUBARR_DROPPED_KWARGS]:
++        del call[key]
++        if key not in _subarr_warned_kwargs:
++            _subarr_warned_kwargs.add(key)
++            logging.getLogger().warning("Ignoring kwarg %r: faster-whisper does not accept it", key)
++    return call
+ 
+ def appendLine(result):
+     if append and result.segments:
+@@ -1208,7 +1306,10 @@ def queue_status():
+         "version": subgen_version,
+         "subarr_subgen_patch_rev": subarr_subgen_patch_rev,
+         "subarr_subgen_release_tag": subarr_subgen_release_tag,
+-        "capabilities": {},
++        "capabilities": {
++            "curated_language_prompts": True,
++            "safe_decode_preset": True,
++        },
+     }
+ 
+ @app.post("/tautulli")
+@@ -1725,18 +1826,14 @@ def asr_task_worker(task_data: dict) -> None:
+             audio = _audio_for_whispercpp(file_content, encode)
+             result = _transcribe_whispercpp(audio, task, language or '', display_name)
+         else:
+-            # Build faster-whisper kwargs; strip any stable-ts-specific keys from SUBGEN_KWARGS.
+-            # Merge so caller-supplied values win over the defaults (restores main-branch behaviour
+-            # where args.update(kwargs) meant user kwargs overrode defaults rather than colliding).
+-            fw_kwargs = {k: v for k, v in kwargs.items() if k not in _STABLE_TS_KWARGS}
+-            fw_call = {
++            # [PATCH 0014] defaults, then global, per-language and per-request kwargs.
++            fw_call = _subarr_fw_call({
+                 "task": task,
+                 "language": language or None,
+                 "word_timestamps": True,
+                 "vad_filter": vad_filter,
+                 "condition_on_previous_text": False,
+-                **fw_kwargs,
+-            }
++            }, language)
+ 
+             # Prepare audio: encoded bytes → BytesIO (in-memory); raw PCM → numpy float32
+             if encode:
+@@ -2772,7 +2869,7 @@ def send_completion_webhook(source_file_path: str, subtitle_file_path: str, lang
+     except Exception as e:
+         logging.error(f"Failed to send completion webhook: {e}")
+ 
+-def gen_subtitles(file_path: str, transcription_type: str, force_language: LanguageCode = LanguageCode.NONE, audio_tracks=None) -> None:
++def gen_subtitles(file_path: str, transcription_type: str, force_language: LanguageCode = LanguageCode.NONE, audio_tracks=None, kwargs_override: dict = None) -> None:
+     """Generates subtitles for a video file.
+ 
+     Args:
+@@ -2780,6 +2877,7 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
+         transcription_type: str - The type of transcription or translation to perform.
+         force_language: LanguageCode - The language to force for transcription or translation.
+         audio_tracks: Pre-fetched audio track list; fetched from file if not provided.
++        kwargs_override: Per-request faster-whisper kwargs; they win over global and per-language kwargs.
+     """
+ 
+     try:
+@@ -2806,15 +2904,14 @@ def gen_subtitles(file_path: str, transcription_type: str, force_language: Langu
+                 # handle_multiple_audio_tracks returns WAV bytes; wrap in BytesIO for faster-whisper
+                 data = io.BytesIO(extracted_audio_file)
+ 
+-            fw_kwargs = {k: v for k, v in kwargs.items() if k not in _STABLE_TS_KWARGS}
+-            fw_call = {
++            # [PATCH 0014] defaults, then global, per-language and per-request kwargs.
++            fw_call = _subarr_fw_call({
+                 "language": force_language.to_iso_639_1() or None,
+                 "task": transcription_type,
+                 "word_timestamps": True,
+                 "vad_filter": vad_filter,
+                 "condition_on_previous_text": False,
+-                **fw_kwargs,
+-            }
++            }, force_language.to_iso_639_1(), kwargs_override)
+ 
+             fw_segments_gen, info = model.transcribe(data, **fw_call)
+             fw_segments = _consume_segments_with_progress(fw_segments_gen, info, display_name)
+diff --git a/tests/subarr_port/test_kwargs_layers.py b/tests/subarr_port/test_kwargs_layers.py
+new file mode 100644
+index 0000000..10439a9
+--- /dev/null
++++ b/tests/subarr_port/test_kwargs_layers.py
+@@ -0,0 +1,571 @@
++import os, sys
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
++import subgen
++
++import copy
++import hashlib
++import json
++import logging
++import pathlib
++import queue
++import subprocess
++import threading
++import time
++import types
++
++import fastapi.testclient
++import pytest
++
++from language_code import LanguageCode
++
++
++BASE = {"task": "transcribe", "language": "ja", "word_timestamps": True, "vad_filter": False, "condition_on_previous_text": False}
++
++
++def _warnings(caplog):
++    return [r for r in caplog.records if r.levelno >= logging.WARNING]
++
++
++# --- Parser _parse_kwargs_env -------------------------------------------------
++
++def test_p1_json_booleans():
++    assert subgen._parse_kwargs_env('{"vad_filter": true, "x": null, "y": false}') == {"vad_filter": True, "x": None, "y": False}
++
++
++def test_p2_python_literal():
++    assert subgen._parse_kwargs_env("{'a': True, 'b': None}") == {"a": True, "b": None}
++
++
++def test_p3_empty_inputs(caplog):
++    with caplog.at_level(logging.WARNING):
++        for value in (None, '', '   '):
++            assert subgen._parse_kwargs_env(value) == {}
++    assert _warnings(caplog) == []
++
++
++def test_p4_invalid_logs_name(caplog):
++    with caplog.at_level(logging.WARNING):
++        assert subgen._parse_kwargs_env('{not valid') == {}
++    assert any('SUBGEN_KWARGS' in r.getMessage() for r in _warnings(caplog))
++    caplog.clear()
++    with caplog.at_level(logging.WARNING):
++        assert subgen._parse_kwargs_env('{not valid', name='SUBGEN_KWARGS_LANG_JA') == {}
++    assert any('SUBGEN_KWARGS_LANG_JA' in r.getMessage() for r in _warnings(caplog))
++
++
++def test_p5_non_dict(caplog):
++    for value in ('[1, 2]', '"x"', '5', 'null'):
++        caplog.clear()
++        with caplog.at_level(logging.WARNING):
++            assert subgen._parse_kwargs_env(value) == {}
++        assert _warnings(caplog)
++
++
++def test_p6_kwargs_is_dict():
++    assert isinstance(subgen.kwargs, dict)
++
++
++def test_p7_literal_type_error(caplog):
++    with caplog.at_level(logging.WARNING):
++        assert subgen._parse_kwargs_env('{[1]: 2}') == {}
++    assert _warnings(caplog)
++
++
++# --- Per-language loader _load_language_kwargs -------------------------------
++
++def test_l1_filters_names():
++    environ = {'SUBGEN_KWARGS_LANG_JA': '{"patience": 1.0}', 'OTHER': 'x', 'SUBGEN_KWARGS': '{"a": 1}'}
++    assert subgen._load_language_kwargs(environ) == {'ja': {'patience': 1.0}}
++
++
++def test_l2_lowercases_and_json_booleans():
++    assert subgen._load_language_kwargs({'SUBGEN_KWARGS_LANG_PT': '{"vad_filter": true}'}) == {'pt': {'vad_filter': True}}
++
++
++def test_l3_bad_beside_good(caplog):
++    with caplog.at_level(logging.WARNING):
++        loaded = subgen._load_language_kwargs({'SUBGEN_KWARGS_LANG_JA': '{nope', 'SUBGEN_KWARGS_LANG_ES': '{"a": 1}'})
++    assert 'ja' not in loaded
++    assert loaded['es'] == {'a': 1}
++    assert any('SUBGEN_KWARGS_LANG_JA' in r.getMessage() for r in _warnings(caplog))
++
++
++def test_l4_non_dict_and_empty(caplog):
++    with caplog.at_level(logging.WARNING):
++        loaded = subgen._load_language_kwargs({'SUBGEN_KWARGS_LANG_JA': '[1]', 'SUBGEN_KWARGS_LANG_ES': '{}'})
++    assert 'ja' not in loaded
++    assert 'es' not in loaded
++
++
++def test_l5_bare_name_ignored(caplog):
++    with caplog.at_level(logging.WARNING):
++        assert subgen._load_language_kwargs({'SUBGEN_KWARGS_LANG_': '{"a": 1}'}) == {}
++
++
++def test_l6_argument_not_modified():
++    environ = {'SUBGEN_KWARGS_LANG_JA': '{"patience": 1.0}', 'OTHER': 'x'}
++    before = copy.deepcopy(environ)
++    subgen._load_language_kwargs(environ)
++    assert environ == before
++
++
++def test_l7_case_duplicate_last_wins():
++    first = {'SUBGEN_KWARGS_LANG_ja': '{"a": 2}', 'SUBGEN_KWARGS_LANG_JA': '{"a": 1}'}
++    second = {'SUBGEN_KWARGS_LANG_JA': '{"a": 1}', 'SUBGEN_KWARGS_LANG_ja': '{"a": 2}'}
++    assert subgen._load_language_kwargs(first) == {'ja': {'a': 2}}
++    assert subgen._load_language_kwargs(second) == {'ja': {'a': 2}}
++
++
++# --- Curated prompts _merge_default_prompts ----------------------------------
++
++def test_c1_all_curated_codes():
++    merged = subgen._merge_default_prompts({})
++    assert set(merged) == {'en', 'ja', 'es', 'fr', 'de', 'it', 'pt', 'ko', 'zh', 'nl', 'ru', 'ar'}
++    for code in merged:
++        assert set(merged[code]) == {'initial_prompt'}
++        assert isinstance(merged[code]['initial_prompt'], str)
++        assert merged[code]['initial_prompt']
++    assert merged['en']['initial_prompt'] == "Hello, how are you? I'm fine, thanks. Where are you going? Let's go."
++
++
++def test_c2_user_prompt_wins():
++    merged = subgen._merge_default_prompts({'en': {'initial_prompt': 'mine'}})
++    assert merged['en']['initial_prompt'] == 'mine'
++
++
++def test_c3_existing_key_kept_with_prompt():
++    merged = subgen._merge_default_prompts({'ja': {'patience': 1.0}})
++    assert merged['ja']['patience'] == 1.0
++    assert merged['ja']['initial_prompt']
++
++
++def test_c4_unknown_language_unchanged():
++    merged = subgen._merge_default_prompts({'sv': {'beam_size': 3}})
++    assert merged['sv'] == {'beam_size': 3}
++    assert 'initial_prompt' not in merged['sv']
++
++
++def test_c5_input_not_modified_and_copied():
++    given = {'ja': {'patience': 1.0}}
++    before = copy.deepcopy(given)
++    merged = subgen._merge_default_prompts(given)
++    assert given == before
++    assert merged['ja'] is not given['ja']
++
++
++def test_c6_prompt_text_is_pinned():
++    blob = json.dumps(subgen.DEFAULT_LANGUAGE_PROMPTS, sort_keys=True, ensure_ascii=True).encode()
++    assert hashlib.sha256(blob).hexdigest() == "bc7d8b70a0086a64d63f34bbaf3030fb5769b89d378c284c48cc63678d4e9a8c"
++
++
++# --- Safe-decode _apply_safe_decode ------------------------------------------
++
++def test_d1_empty():
++    assert subgen._apply_safe_decode({}) == {
++        'condition_on_previous_text': False,
++        'no_speech_threshold': 0.6,
++        'compression_ratio_threshold': 2.4,
++    }
++
++
++def test_d2_user_values_win():
++    result = subgen._apply_safe_decode({'condition_on_previous_text': True, 'beam_size': 5})
++    assert result['condition_on_previous_text'] is True
++    assert result['beam_size'] == 5
++    assert result['no_speech_threshold'] == 0.6
++    assert result['compression_ratio_threshold'] == 2.4
++
++
++def test_d3_argument_not_modified():
++    given = {'beam_size': 5}
++    before = copy.deepcopy(given)
++    subgen._apply_safe_decode(given)
++    assert given == before
++
++
++# --- Module wiring (subprocess) ----------------------------------------------
++
++REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
++_CHILD = (
++    "import json\n"
++    "import tests.conftest\n"
++    "import subgen\n"
++    "print('RESULT ' + json.dumps({'kwargs': subgen.kwargs, 'lang': subgen.language_specific_kwargs}))\n"
++)
++
++def _import_with_env(extra):
++    env = {k: v for k, v in os.environ.items()
++           if not k.startswith(("SUBGEN_KWARGS", "SUBARR_SUBGEN_"))}
++    env.update({"MONITOR": "False", "CONCURRENT_TRANSCRIPTIONS": "0", "TRANSCRIBE_FOLDERS": ""})
++    env.update(extra)
++    out = subprocess.run([sys.executable, "-c", _CHILD], cwd=REPO_ROOT, env=env,
++                         capture_output=True, encoding="utf-8", timeout=120)
++    assert out.returncode == 0, out.stderr[-2000:]
++    line = [ln for ln in out.stdout.splitlines() if ln.startswith("RESULT ")][-1]
++    return json.loads(line[len("RESULT "):])
++
++
++def test_w1_defaults():
++    result = _import_with_env({})
++    assert result['kwargs'] == {}
++    assert set(result['lang']) == {'en', 'ja', 'es', 'fr', 'de', 'it', 'pt', 'ko', 'zh', 'nl', 'ru', 'ar'}
++
++
++def test_w2_global_kwargs():
++    result = _import_with_env({'SUBGEN_KWARGS': '{"vad_filter": true, "beam_size": 5}'})
++    assert result['kwargs'] == {"vad_filter": True, "beam_size": 5}
++
++
++def test_w3_default_prompts_off():
++    result = _import_with_env({'SUBARR_SUBGEN_DEFAULT_PROMPTS': 'false', 'SUBGEN_KWARGS_LANG_JA': '{"patience": 1.0}'})
++    assert result['lang'] == {"ja": {"patience": 1.0}}
++
++
++def test_w4_safe_decode_on():
++    result = _import_with_env({'SUBARR_SUBGEN_SAFE_DECODE': 'true', 'SUBGEN_KWARGS': '{"no_speech_threshold": 0.3}'})
++    assert result['kwargs'] == {"no_speech_threshold": 0.3, "condition_on_previous_text": False, "compression_ratio_threshold": 2.4}
++
++
++def test_w5_safe_decode_off_by_default():
++    result = _import_with_env({'SUBGEN_KWARGS': '{"beam_size": 5}'})
++    assert result['kwargs'] == {"beam_size": 5}
++
++
++def test_w6_language_prompt_wins():
++    result = _import_with_env({'SUBGEN_KWARGS_LANG_JA': '{"initial_prompt": "mine"}'})
++    assert result['lang']['ja']['initial_prompt'] == 'mine'
++    assert result['lang']['en']['initial_prompt'] == "Hello, how are you? I'm fine, thanks. Where are you going? Let's go."
++
++
++def test_w7_global_prompt_disables_curated():
++    result = _import_with_env({'SUBGEN_KWARGS': '{"initial_prompt": "global"}', 'SUBGEN_KWARGS_LANG_JA': '{"patience": 1.0}'})
++    assert result['lang'] == {"ja": {"patience": 1.0}}
++    assert result['kwargs'] == {"initial_prompt": "global"}
++
++
++def test_w8_bad_env_keeps_log_format():
++    child = (
++        "import logging\n"
++        "import tests.conftest\n"
++        "import subgen\n"
++        "fmts = [h.formatter._fmt for h in logging.getLogger().handlers if h.formatter]\n"
++        "print('RESULT ' + repr((subgen.kwargs, any('asctime' in f for f in fmts))))\n"
++    )
++    env = {k: v for k, v in os.environ.items()
++           if not k.startswith(("SUBGEN_KWARGS", "SUBARR_SUBGEN_"))}
++    env.update({"MONITOR": "False", "CONCURRENT_TRANSCRIPTIONS": "0", "TRANSCRIBE_FOLDERS": "",
++                "SUBGEN_KWARGS": "{bad", "SUBGEN_KWARGS_LANG_JA": "[1]"})
++    out = subprocess.run([sys.executable, "-c", child], cwd=REPO_ROOT, env=env,
++                         capture_output=True, encoding="utf-8", timeout=120)
++    assert out.returncode == 0, out.stderr[-2000:]
++    assert out.stdout.splitlines()[-1] == "RESULT ({}, True)"
++    assert "SUBGEN_KWARGS is not a JSON object" in out.stderr
++    assert "SUBGEN_KWARGS_LANG_JA is not a JSON object" in out.stderr
++
++
++# --- Helper _subarr_fw_call --------------------------------------------------
++
++def test_h1_base_copy(monkeypatch):
++    monkeypatch.setattr(subgen, "kwargs", {})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {})
++    result = subgen._subarr_fw_call(BASE, "ja")
++    assert result == BASE
++    assert result is not BASE
++
++
++def test_h2_global_wins_over_base(monkeypatch):
++    monkeypatch.setattr(subgen, "kwargs", {"vad_filter": True, "beam_size": 5})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {})
++    result = subgen._subarr_fw_call(BASE, "ja")
++    assert result['vad_filter'] is True
++    assert result['beam_size'] == 5
++
++
++def test_h3_per_language_wins_over_global(monkeypatch):
++    monkeypatch.setattr(subgen, "kwargs", {"patience": 1.0})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {"ja": {"patience": 2.0}})
++    assert subgen._subarr_fw_call(BASE, "ja")['patience'] == 2.0
++    assert subgen._subarr_fw_call(BASE, "en")['patience'] == 1.0
++
++
++def test_h4_code_case_and_whitespace(monkeypatch):
++    monkeypatch.setattr(subgen, "kwargs", {"patience": 1.0})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {"ja": {"patience": 2.0}})
++    assert subgen._subarr_fw_call(BASE, "JA")['patience'] == 2.0
++    assert subgen._subarr_fw_call(BASE, " ja ")['patience'] == 2.0
++
++
++def test_h5_override_wins(monkeypatch):
++    monkeypatch.setattr(subgen, "kwargs", {"patience": 1.0})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {"ja": {"patience": 2.0}})
++    result = subgen._subarr_fw_call(BASE, "ja", {"patience": 3.0, "beam_size": 1})
++    assert result['patience'] == 3.0
++    assert result['beam_size'] == 1
++
++
++def test_h6_falsy_code_skips_language_layer(monkeypatch):
++    monkeypatch.setattr(subgen, "kwargs", {})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {"": {"patience": 9.0}, "none": {"patience": 8.0}})
++    assert 'patience' not in subgen._subarr_fw_call(BASE, None)
++    assert 'patience' not in subgen._subarr_fw_call(BASE, '')
++
++
++def test_h7_dropped_keys_from_any_layer(monkeypatch):
++    monkeypatch.setattr(subgen, "kwargs", {"regroup": "x"})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {"ja": {"suppress_silence": True}})
++    override = {"input_sr": 16000, "min_word_dur": 0.1, "denoiser": "d", "vad_threshold": 0.3, "progress_callback": 1}
++    result = subgen._subarr_fw_call(BASE, "ja", override)
++    for key in ('regroup', 'suppress_silence', 'input_sr', 'min_word_dur', 'denoiser', 'vad_threshold', 'progress_callback'):
++        assert key not in result
++    for key, value in BASE.items():
++        assert result[key] == value
++
++
++def test_h8_warn_once_per_key(monkeypatch, caplog):
++    monkeypatch.setattr(subgen, "kwargs", {})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {})
++    monkeypatch.setattr(subgen, "_subarr_warned_kwargs", set())
++    with caplog.at_level(logging.WARNING):
++        subgen._subarr_fw_call(BASE, "ja", {"regroup": "x"})
++        subgen._subarr_fw_call(BASE, "ja", {"regroup": "x"})
++    hits = [r for r in caplog.records if r.levelno >= logging.WARNING and 'regroup' in r.getMessage()]
++    assert len(hits) == 1
++
++
++def test_h9_non_dict_override_ignored(monkeypatch):
++    monkeypatch.setattr(subgen, "kwargs", {})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {})
++    for value in ("x", ["a"], 5):
++        assert subgen._subarr_fw_call(BASE, "ja", value) == BASE
++
++
++def test_h10_inputs_not_modified(monkeypatch):
++    global_kwargs = {"beam_size": 5}
++    lang_kwargs = {"ja": {"patience": 2.0}}
++    override = {"patience": 3.0}
++    monkeypatch.setattr(subgen, "kwargs", global_kwargs)
++    monkeypatch.setattr(subgen, "language_specific_kwargs", lang_kwargs)
++    base_before = copy.deepcopy(BASE)
++    global_before = copy.deepcopy(global_kwargs)
++    lang_before = copy.deepcopy(lang_kwargs)
++    override_before = copy.deepcopy(override)
++    subgen._subarr_fw_call(BASE, "ja", override)
++    assert BASE == base_before
++    assert global_kwargs == global_before
++    assert lang_kwargs == lang_before
++    assert override == override_before
++
++
++def test_h11_unknown_key_passes_through(monkeypatch):
++    monkeypatch.setattr(subgen, "kwargs", {})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {})
++    assert subgen._subarr_fw_call(BASE, "ja", {"definitely_unknown": 1})['definitely_unknown'] == 1
++
++
++# --- Call sites --------------------------------------------------------------
++
++class _FakeModel:
++    def __init__(self):
++        self.calls = []
++
++    def transcribe(self, audio, **kw):
++        self.calls.append(kw)
++        return [], types.SimpleNamespace(language="en", duration=0.0)
++
++
++class _Container:
++    def __init__(self):
++        self.result = None
++        self.error = None
++
++    def set_result(self, r):
++        self.result = r
++
++    def set_error(self, e):
++        self.error = e
++
++
++def _stub(monkeypatch):
++    fake = _FakeModel()
++    monkeypatch.setattr(subgen, "model", fake)
++    monkeypatch.setattr(subgen, "start_model", lambda: None)
++    monkeypatch.setattr(subgen, "delete_model", lambda: None)
++    monkeypatch.setattr(subgen, "transcribe_backend", "faster-whisper")
++    monkeypatch.setattr(subgen, "_consume_segments_with_progress", lambda gen, info, name: [])
++    monkeypatch.setattr(subgen, "extract_words", lambda segs: [])
++    monkeypatch.setattr(subgen, "split_segments", lambda words, name="": [])
++    monkeypatch.setattr(subgen, "handle_multiple_audio_tracks", lambda *a, **k: None)
++    monkeypatch.setattr(subgen, "vad_filter", False)
++    monkeypatch.setattr(subgen, "kwargs", {})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {})
++    return fake
++
++
++def test_s1_gen_subtitles_all_layers(monkeypatch):
++    fake = _stub(monkeypatch)
++    monkeypatch.setattr(subgen, "kwargs", {"beam_size": 5, "patience": 1.0})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {"ja": {"patience": 2.0, "initial_prompt": "p"}})
++    subgen.gen_subtitles("/media/a.mkv", "transcribe", LanguageCode.from_string("ja"), kwargs_override={"beam_size": 1})
++    assert len(fake.calls) == 1
++    call = fake.calls[0]
++    assert call['beam_size'] == 1
++    assert call['patience'] == 2.0
++    assert call['initial_prompt'] == 'p'
++    assert call['language'] == 'ja'
++    assert call['task'] == 'transcribe'
++    assert call['word_timestamps'] is True
++
++
++def test_s2_gen_subtitles_without_override(monkeypatch):
++    fake = _stub(monkeypatch)
++    subgen.gen_subtitles("/media/a.mkv", "transcribe", LanguageCode.from_string("ja"))
++    assert len(fake.calls) == 1
++    call = fake.calls[0]
++    assert call['language'] == 'ja'
++    assert call['task'] == 'transcribe'
++    assert call['word_timestamps'] is True
++    assert call['vad_filter'] is False
++    assert call['condition_on_previous_text'] is False
++
++
++def test_s3_gen_subtitles_no_language(monkeypatch):
++    fake = _stub(monkeypatch)
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {"ja": {"patience": 2.0}})
++    subgen.gen_subtitles("/media/a.mkv", "transcribe", LanguageCode.NONE)
++    assert len(fake.calls) == 1
++    assert fake.calls[0]['language'] is None
++    assert 'patience' not in fake.calls[0]
++
++
++def test_s4_gen_subtitles_drops_keys(monkeypatch):
++    fake = _stub(monkeypatch)
++    monkeypatch.setattr(subgen, "kwargs", {"regroup": "x", "suppress_silence": True})
++    subgen.gen_subtitles("/media/a.mkv", "transcribe", LanguageCode.from_string("ja"))
++    assert len(fake.calls) == 1
++    assert 'regroup' not in fake.calls[0]
++    assert 'suppress_silence' not in fake.calls[0]
++
++
++def test_s5_asr_task_worker_per_language(monkeypatch):
++    fake = _stub(monkeypatch)
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {"ja": {"patience": 2.0}})
++    container = _Container()
++    subgen.asr_task_worker({
++        "path": "asr-x", "task": "transcribe", "language": "JA",
++        "audio_content": b"x", "encode": True, "result_container": container,
++    })
++    assert container.error is None
++    assert len(fake.calls) == 1
++    call = fake.calls[0]
++    assert call['patience'] == 2.0
++    assert call['language'] == 'JA'
++    assert call['task'] == 'transcribe'
++    assert call['word_timestamps'] is True
++    assert call['vad_filter'] is False
++    assert call['condition_on_previous_text'] is False
++
++
++def test_s6_asr_task_worker_no_language(monkeypatch):
++    fake = _stub(monkeypatch)
++    monkeypatch.setattr(subgen, "kwargs", {"beam_size": 5})
++    monkeypatch.setattr(subgen, "language_specific_kwargs", {"ja": {"patience": 2.0}})
++    container = _Container()
++    subgen.asr_task_worker({
++        "path": "asr-x", "task": "transcribe", "language": None,
++        "audio_content": b"x", "encode": True, "result_container": container,
++    })
++    assert container.error is None
++    assert len(fake.calls) == 1
++    call = fake.calls[0]
++    assert call['language'] is None
++    assert 'patience' not in call
++    assert call['beam_size'] == 5
++
++
++def test_s7_asr_task_worker_drops_key(monkeypatch):
++    fake = _stub(monkeypatch)
++    monkeypatch.setattr(subgen, "kwargs", {"denoiser": "d"})
++    container = _Container()
++    subgen.asr_task_worker({
++        "path": "asr-x", "task": "transcribe", "language": None,
++        "audio_content": b"x", "encode": True, "result_container": container,
++    })
++    assert container.error is None
++    assert len(fake.calls) == 1
++    assert 'denoiser' not in fake.calls[0]
++
++
++# --- Worker hand-off ---------------------------------------------------------
++
++class _Stop(BaseException):
++    pass
++
++
++class _OneShotQueue:
++    def __init__(self, task):
++        self._task = task
++        self._owner = threading.get_ident()
++        self.done = []
++
++    def get(self, block=True, timeout=None):
++        if threading.get_ident() != self._owner:
++            time.sleep(0.05)
++            raise queue.Empty
++        if self._task is None:
++            raise _Stop()
++        task, self._task = self._task, None
++        return task
++
++    def get_processing_tasks(self):
++        return []
++
++    def get_queued_tasks(self):
++        return []
++
++    def task_done(self):
++        pass
++
++    def mark_done(self, task):
++        self.done.append(task)
++
++    def put(self, task):
++        return True
++
++
++def _run_worker_once(monkeypatch, task):
++    calls = []
++
++    def recorder(*args, **kwargs):
++        calls.append((args, kwargs))
++
++    q = _OneShotQueue(task)
++    monkeypatch.setattr(subgen, "gen_subtitles", recorder)
++    monkeypatch.setattr(subgen, "delete_model", lambda: None)
++    monkeypatch.setattr(subgen, "task_queue", q)
++    with pytest.raises(_Stop):
++        subgen.transcription_worker()
++    return calls, q
++
++
++def test_q1_worker_passes_override(monkeypatch):
++    task = {"path": "/media/a.mkv", "transcribe_or_translate": "transcribe", "force_language": None,
++            "kwargs_override": {"beam_size": 2}}
++    calls, q = _run_worker_once(monkeypatch, task)
++    assert len(calls) == 1
++    assert calls[0][1]['kwargs_override'] == {"beam_size": 2}
++    assert q.done == [task]
++
++
++def test_q2_worker_defaults_override_none(monkeypatch):
++    task = {"path": "/media/a.mkv", "transcribe_or_translate": "transcribe", "force_language": None}
++    calls, q = _run_worker_once(monkeypatch, task)
++    assert len(calls) == 1
++    assert calls[0][1]['kwargs_override'] is None
++    assert q.done == [task]
++
++
++# --- /queue ------------------------------------------------------------------
++
++def test_g1_capabilities():
++    body = fastapi.testclient.TestClient(subgen.app).get("/queue").json()
++    assert body["capabilities"] == {"curated_language_prompts": True, "safe_decode_preset": True}
+diff --git a/tests/subarr_port/test_queue_contract.py b/tests/subarr_port/test_queue_contract.py
+index 11585ce..4ff7362 100644
+--- a/tests/subarr_port/test_queue_contract.py
++++ b/tests/subarr_port/test_queue_contract.py
+@@ -26,7 +26,7 @@ LANDED_TOP_LEVEL = [
+     "subarr_subgen_release_tag",
+     "capabilities",
+ ]
+-LANDED_CAPABILITIES = set()
++LANDED_CAPABILITIES = {"curated_language_prompts", "safe_decode_preset"}
+ 
+ 
+ def _json_type(value):
+@@ -302,7 +302,7 @@ def test_t17_capability_set(monkeypatch):
+     q = _ParkedQueue()
+     monkeypatch.setattr(subgen, "task_queue", q)
+     body = _client().get("/queue").json()
+-    assert body["capabilities"] == {}
++    assert all(v is True for v in body["capabilities"].values())
+     assert set(body["capabilities"]) == LANDED_CAPABILITIES
+     assert LANDED_CAPABILITIES <= set(FIXTURE["capabilities"])
+ 

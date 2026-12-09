@@ -99,7 +99,7 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: free disk space (CUDA 12.8 base + torch cu128 need headroom)
+      - name: free disk space (the CUDA base image needs headroom)
         run: |
           # Same reclaim as release.yml — the trivy job builds the full image,
           # which the default runner's ~14 GB can't hold (#163).
@@ -162,8 +162,8 @@ jobs:
           exit-code: "0"
           ignore-unfixed: true
           trivyignores: .trivyignore.yaml
-          # The cu128 torch stack ships a ~2GB libtorch_cuda.so; trivy's
-          # default 5m deadline isn't enough to walk it and it dies with
+          # Set when the image carried torch's ~2GB libtorch_cuda.so: trivy's
+          # default 5m deadline was not enough to walk it and it died with
           # "context deadline exceeded" (#163 fallout). Give it room.
           timeout: "20m"
           # Vuln scan only — secret scanning a multi-GB CUDA image is slow
