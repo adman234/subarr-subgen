@@ -1,0 +1,37 @@
+{
+  "queue_endpoint": "present (patched build)",
+  "version": "2026.12.4",
+  "model": "large-v3",
+  "compute_type": "float16",
+  "patch_rev": "v5.0",
+  "release_tag": "dev-phase3",
+  "capabilities": {
+    "curated_language_prompts": true,
+    "safe_decode_preset": true,
+    "asr_arena": true,
+    "asr_vanilla_base": true,
+    "asr_detected_language": true,
+    "robust_language_detection": true,
+    "detect_language_track": true,
+    "queue_cancel": true,
+    "skip_audio_languages": [],
+    "transcribe_or_translate": "translate",
+    "subtitle_language_name": "",
+    "ignore_forced_subtitles": true,
+    "ignore_image_subtitles": false,
+    "audio_language_override": true,
+    "per_request_kwargs": true,
+    "per_request_task": true,
+    "request_ignore_forced": true,
+    "bypass_skip": true,
+    "runtime_config": true,
+    "async_config": true,
+    "concurrent_transcriptions": 1,
+    "preferred_audio_languages": [
+      "en"
+    ],
+    "force_detected_language_to": null
+  },
+  "task": "transcribe",
+  "clip_count": 36
+}
