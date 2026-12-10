@@ -39,6 +39,9 @@ FROM nvidia/cuda:12.9.1-cudnn-runtime-ubuntu22.04
 # upgrade in its own small layer, app files, and release metadata LAST.
 # tests/test_dockerfile_layers.py locks this.
 
+# Retry flaky Ubuntu mirror downloads instead of failing the build.
+RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries
+
 # Apt packages — installed, NOT upgraded here. The upgrade lives in its own
 # later layer so refreshing security patches never rebuilds torch.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
