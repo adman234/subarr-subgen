@@ -33,6 +33,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   analyze:
     name: CodeQL (${{ matrix.language }})
@@ -45,6 +49,7 @@ jobs:
       fail-fast: false
       matrix:
         language: [python]
+    timeout-minutes: 30
     steps:
       # No submodules: keep the vendored upstream/subgen.py off disk so CodeQL
       # only ever sees our own scripts/.

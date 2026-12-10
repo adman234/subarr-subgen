@@ -33,6 +33,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
     name: published image OS package staleness
@@ -46,6 +50,7 @@ jobs:
       # This repo's own published image (fork-image.yml pushes
       # ghcr.io/<owner>/subarr-subgen:latest), not the upstream project's.
       OWNER: ${{ github.repository_owner }}
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,7 +73,7 @@ jobs:
           # `apt list --upgradable` needs fresh lists; the image strips them.
           # --entrypoint sh so this does not boot subgen.
           docker run --rm --entrypoint sh "$IMAGE" -c \
-            'apt-get update -qq >/dev/null 2>&1 && apt list --upgradable 2>/dev/null' \
+            'apt-get -o Acquire::Retries=5 update -qq >/dev/null 2>&1 && apt list --upgradable 2>/dev/null' \
             | grep -v '^Listing' | sort > all.txt || true
 
           grep -- '-security' all.txt > sec.txt || true
