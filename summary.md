@@ -3,6 +3,13 @@
 Last updated 2026-11-07. Covers the chat that started 2026-10-07 plus the
 fork commits made since (up to `6a4a941` on `adman234/subarr-subgen` main).
 
+> **Out of date for the build (2026-12-11):** since the upstream v5.0 sync the
+> fork is a layer in `fork/` on top of upstream's files, which stay byte for
+> byte upstream's: no `docker/Dockerfile.cpu`, no torch, no numbered Parakeet
+> patches. Read `fork/README.md` (layout and sync steps), `.github/README.md`
+> (what the fork adds, settings) and `fork/RELEASES.md` (history). The goal,
+> the Unraid paths and the template values below still hold.
+
 ## Goal
 
 Replace two GPU Whisper services on the Unraid server with NVIDIA **Parakeet
