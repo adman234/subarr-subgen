@@ -23,17 +23,12 @@ on:
         description: "Tag to release (e.g. v2026.05.3-r1)"
         required: true
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   release:
     runs-on: ubuntu-latest
     permissions:
       contents: write
       packages: write
-    timeout-minutes: 60
     steps:
       - name: checkout (with submodules)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

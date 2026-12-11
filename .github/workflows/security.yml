@@ -29,10 +29,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   bandit:
     name: bandit (scripts/)
@@ -41,7 +37,6 @@ jobs:
       contents: read
       security-events: write # upload-sarif (best-effort)
       actions: read
-    timeout-minutes: 80
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -72,7 +67,6 @@ jobs:
       # Pinned by digest (v1.142.0) — mutable tags on security tooling are the
       # trivy-action Mar-2026 tag-poisoning lesson. Same pin as coaxk/subarr.
       image: semgrep/semgrep@sha256:03402a5040a88a570dec58375ef1a19fa777dd61575afdc7d5527ddf308dd765
-    timeout-minutes: 80
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -99,7 +93,6 @@ jobs:
       contents: read
       security-events: write # upload-sarif (best-effort)
       actions: read
-    timeout-minutes: 80
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -16,10 +16,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   zizmor:
     # Blocking workflow-security audit — mirrors coaxk/subarr's gate so the
@@ -27,7 +23,6 @@ jobs:
     # images) can't silently regress.
     name: zizmor
     runs-on: ubuntu-latest
-    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,7 +38,6 @@ jobs:
   patches:
     name: apply + validate
     runs-on: ubuntu-latest
-    timeout-minutes: 60
     steps:
       - name: checkout (with submodules)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,7 +91,6 @@ jobs:
     name: docker build
     needs: patches
     runs-on: ubuntu-latest
-    timeout-minutes: 60
     steps:
       - name: checkout (with submodules)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

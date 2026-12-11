@@ -40,30 +40,47 @@ never conflict:
 - `fork/` (this directory): `parakeet_backend.py`, `patches/`, `apply.sh`,
   `validate.py`, `Dockerfile`, `docker-bake.hcl`, `requirements.txt`,
   `parakeet-smoke.py`, `README.md`, `RELEASES.md`
-- `.github/workflows/fork-image.yml`
+- `.github/README.md`: the fork's front page. GitHub shows it in place of the
+  root `README.md`, which stays upstream's.
+- `.github/workflows/fork-image.yml` (build, smoke test, publish) and
+  `.github/workflows/fork-image-staleness.yml` (weekly check of the published
+  `:latest`; the fork's copy of upstream's `image-staleness.yml`)
 - `tests/test_parakeet_backend.py`, `tests/test_fork_layer.py`,
   `tests/test_translate_naming.py`
 - `unraid/` (templates and icon), `summary.md`, `renovate.json`
 
-Upstream files the fork still edits (these can conflict on a merge):
+The only change to an upstream file is a deletion: `.github/dependabot.yml`
+(Renovate is used instead). Everything else upstream ships, including
+`README.md`, `.trivyignore.yaml`, every workflow under `.github/workflows/`
+other than the two `fork-*` ones, `docker/`, `patches/`, `scripts/`,
+`RELEASES.md` and `CHANGELOG.md`, is upstream's byte for byte, so GitHub's
+"Sync fork" merges it without conflicts. Keep it that way: a fork change goes
+into a fork-only file, never into an upstream one. `tests/test_fork_layer.py`
+fails if Parakeet shows up in upstream's Docker and patch files.
 
-- `README.md`: the fork section above the first `---` only.
-- `.trivyignore.yaml`: the fork's filelock entries (upstream has one of them).
-- `.github/workflows/image-staleness.yml`: checks the fork's own image.
-- `scripts/sticky-issue.sh`: creates a missing label first.
-- `.github/dependabot.yml`: deleted (Renovate is used instead).
-
-`docker/Dockerfile`, `docker/constraints.txt`, `patches/`, `RELEASES.md`,
-`CHANGELOG.md` and `scripts/validate-patched.py` are upstream's, byte for
-byte. `tests/test_fork_layer.py` fails if Parakeet shows up in them.
+Upstream's workflows that only make sense in coaxk's repo stay in the tree
+but are disabled in this repo's Actions tab: `image-staleness` (checks
+coaxk's image; the fork has its own). A disabled workflow stays disabled
+across syncs.
 
 ## Syncing upstream (routine)
 
+Normally: click **Sync fork** on `main` on GitHub. The merge goes straight to
+`main`, and `fork-image.yml` then applies the patches, runs the tests and the
+real-model smoke test, and publishes `:latest` and `:gpu` only if all of that
+passes (a red run notifies you and publishes nothing). Sync when you are ready
+for the new upstream version to reach the running install.
+
+Use the steps below instead when Sync fork reports a conflict, when the
+`fork-image` run on `main` fails after a sync (usually a fork patch that no
+longer applies), or when you want to review an upstream release in a PR first:
+
 1. `git fetch upstream --tags` and branch from `main`:
    `git checkout -b sync-upstream-<version> main`.
-2. `git merge --no-ff <tag>` (for example `v2026.12.4-r1`). Conflicts can only
-   be in the files listed above as "still edits"; for anything else take
-   upstream's side (`git checkout --theirs <file>`).
+2. `git merge --no-ff <tag>` (for example `v2026.12.4-r1`). The only possible
+   conflict is `.github/dependabot.yml` (modify/delete): keep it deleted
+   (`git rm .github/dependabot.yml`). For any other file take upstream's side
+   (`git checkout --theirs <file>`).
 3. `git submodule update --init upstream`, then `bash fork/apply.sh`.
    - Upstream patches fail: upstream's problem, the release is broken; stop.
    - A fork patch fails: upstream changed the lines around the hook. Re-make
@@ -78,7 +95,10 @@ byte. `tests/test_fork_layer.py` fails if Parakeet shows up in them.
    `fork/Dockerfile`).
 6. With onnx-asr, onnxruntime, faster-whisper and ffmpeg installed:
    `python fork/parakeet-smoke.py <model dir> <english.wav>`.
-7. Re-check `.trivyignore.yaml` if upstream changed `docker/constraints.txt`.
+7. The fork layer adds only onnx-asr (pure Python, no new dependencies) to
+   upstream's image, so upstream's `.trivyignore.yaml` and `security.yml`
+   cover the fork image too. If the trivy gate goes red, the fix goes to
+   upstream; the fork does not carry its own exceptions.
 8. Push the branch and open a PR. `fork-image.yml` runs the same checks and
    builds both images without pushing. Merge to `main` (merge commit) when it
    is green; that publishes `:latest` and `:gpu`.
