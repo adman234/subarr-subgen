@@ -1,0 +1,1049 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Tue, 8 Dec 2026 00:57:43 +1100
+Subject: [PATCH 05/18] 0008: detection family (robust multi-window detection
+ with track choice, logged probability, direct-task claim)
+
+---
+ subgen.py                                | 193 ++++++-
+ tests/subarr_port/test_asr_arena.py      |  10 +-
+ tests/subarr_port/test_detection.py      | 685 +++++++++++++++++++++++
+ tests/subarr_port/test_queue_contract.py |   2 +-
+ 4 files changed, 867 insertions(+), 23 deletions(-)
+ create mode 100644 tests/subarr_port/test_detection.py
+
+diff --git a/subgen.py b/subgen.py
+index 9fded32..fc28efd 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -67,7 +67,7 @@ import time
+ import wave
+ import xml.etree.ElementTree as ET
+ import zlib
+-from collections import OrderedDict, deque
++from collections import Counter, OrderedDict, deque
+ from concurrent.futures import ThreadPoolExecutor
+ from contextlib import asynccontextmanager, closing, contextmanager
+ from dataclasses import dataclass, field
+@@ -88,7 +88,7 @@ from fastapi import (
+     Request,
+     UploadFile,
+ )
+-from fastapi.responses import StreamingResponse
++from fastapi.responses import JSONResponse, StreamingResponse
+ from watchdog.events import FileSystemEventHandler
+ from watchdog.observers.polling import PollingObserver as Observer
+ 
+@@ -387,6 +387,27 @@ model_load_lock = Lock()
+ active_direct_tasks = 0
+ active_direct_tasks_lock = Lock()
+ 
++
++@contextmanager
++def direct_task_claim():
++    """[PATCH 0054] Claim a direct (queue-bypassing) use of the model.
++
++    perform_model_cleanup() reads "is the system idle" and then unloads the model, holding
++    model_cleanup_lock across both. Incrementing the counter under that same lock means the
++    claim either lands first (the cleanup then sees a non-zero counter and skips) or waits for
++    the unload to finish (the caller's start_model() then re-creates the model). Lock order is
++    model_cleanup_lock then active_direct_tasks_lock, as in perform_model_cleanup(). The cleanup
++    lock is released before the caller uses the model."""
++    global active_direct_tasks
++    with model_cleanup_lock:
++        with active_direct_tasks_lock:
++            active_direct_tasks += 1
++    try:
++        yield
++    finally:
++        with active_direct_tasks_lock:
++            active_direct_tasks -= 1
++
+ in_docker = os.path.exists('/.dockerenv')
+ docker_status = "Docker" if in_docker else "Standalone"
+ 
+@@ -1320,6 +1341,8 @@ def queue_status():
+             "asr_arena": True,
+             "asr_vanilla_base": True,
+             "asr_detected_language": True,
++            "robust_language_detection": True,
++            "detect_language_track": True,
+         },
+     }
+ 
+@@ -1978,9 +2001,11 @@ async def detect_language(
+             
+         logging.info("Immediate language detection (Queue Bypass)" + (f" for {video_file}" if video_file else ""))
+         
+-        # Track that we are directly using the model outside the queue
+-        with active_direct_tasks_lock:
+-            active_direct_tasks += 1
++        # Track that we are directly using the model outside the queue.
++        # [PATCH 0054] The claim waits for a model cleanup that is in progress, so it is taken
++        # in a worker thread and never blocks the event loop.
++        claim = direct_task_claim()
++        await asyncio.to_thread(claim.__enter__)
+         task_started = True
+         
+         # --- RUN IMMEDIATELY ---
+@@ -1997,6 +2022,7 @@ async def detect_language(
+         else:
+             audio_bytes = None
+ 
++        probability = None  # [PATCH 0008] whisper.cpp reports no probability
+         # Offload the heavy AI inference to a background thread
+         if transcribe_backend == 'whispercpp':
+             if audio_bytes is None:
+@@ -2008,11 +2034,13 @@ async def detect_language(
+             else:
+                 audio_data = np.frombuffer(_pcm_window(file_content, detect_lang_offset, detect_lang_length),
+                                            np.int16).astype(np.float32) / 32768.0
+-            lang_code = _fw_language(await asyncio.to_thread(model.detect_language, audio_data))
++            fw_detected = await asyncio.to_thread(model.detect_language, audio_data)
++            lang_code = _fw_language(fw_detected)
++            probability = _subarr_fw_probability(fw_detected)
+ 
+         detected = LanguageCode.from_string(lang_code)
+         
+-        logging.info(f"Detect Language Result: {detected.to_name()} ({detected.to_iso_639_1()})")
++        logging.info(f"Detect Language Result: {detected.to_name()} ({detected.to_iso_639_1()}) [probability: {_subarr_probability_text(probability)}]")
+         
+         return {
+             "detected_language": detected.to_name(),
+@@ -2026,8 +2054,7 @@ async def detect_language(
+         await audio_file.close()
+         # Decrement counter so delete_model() knows we are done
+         if task_started:
+-            with active_direct_tasks_lock:
+-                active_direct_tasks -= 1
++            claim.__exit__(None, None, None)  # [PATCH 0054] releases the claim
+             delete_model() # Schedules VRAM cleanup if system is idle
+ 
+ # ============================================================================
+@@ -2058,6 +2085,7 @@ def detect_language_from_upload(task_data: dict) -> None:
+         
+         start_model()
+ 
++        probability = None  # [PATCH 0008] whisper.cpp reports no probability
+         if transcribe_backend == 'whispercpp':
+             if encode:
+                 wav = extract_audio_segment_from_content(file_content, detect_lang_offset, detect_lang_length)
+@@ -2076,11 +2104,13 @@ def detect_language_from_upload(task_data: dict) -> None:
+             else:
+                 audio = np.frombuffer(_pcm_window(file_content, detect_lang_offset, detect_lang_length),
+                                       np.int16).astype(np.float32) / 32768.0
+-            lang_code = _fw_language(model.detect_language(audio))
++            fw_detected = model.detect_language(audio)
++            lang_code = _fw_language(fw_detected)
++            probability = _subarr_fw_probability(fw_detected)
+         detected_language = LanguageCode.from_string(lang_code)
+         language_code = detected_language.to_iso_639_1()
+ 
+-        logging.info(f"Detected language: {detected_language.to_name()} ({language_code}) - ID: {task_id}")
++        logging.info(f"Detected language: {detected_language.to_name()} ({language_code}) [probability: {_subarr_probability_text(probability)}] - ID: {task_id}")
+         
+         # Set the result for the blocking endpoint
+         if result_container:
+@@ -2166,14 +2196,17 @@ def detect_language_task(path, original_task_data=None):
+             int(detect_language_length)
+         )
+         
++        probability = None  # [PATCH 0008] whisper.cpp reports no probability
+         if transcribe_backend == 'whispercpp':
+             lang_code = detect_language_whispercpp(audio_segment)
+         else:
+             audio = wav_bytes_to_numpy(audio_segment)
+-            lang_code = _fw_language(model.detect_language(audio))
++            fw_detected = model.detect_language(audio)
++            lang_code = _fw_language(fw_detected)
++            probability = _subarr_fw_probability(fw_detected)
+         detected_language = LanguageCode.from_string(lang_code)
+ 
+-        logging.info(f"Detected language: {detected_language.to_name()}")
++        logging.info(f"Detected language: {detected_language.to_name()} [probability: {_subarr_probability_text(probability)}]")
+ 
+     except Exception as e:
+         logging.error(f"Error detecting language for file: {e}", exc_info=True)
+@@ -2197,7 +2230,117 @@ def detect_language_task(path, original_task_data=None):
+                 
+     return task_data
+ 
+-def extract_audio_segment_to_memory(input_file, start_time, duration):
++
++# [PATCH 0011] Robust language detection. One window at the start of a file is fragile: a silent
++# intro, narration in another language, credits music. Several windows spread across the file
++# each cast one vote, and the caller gets every window's result as evidence.
++def _subarr_robust_offsets(duration, chunks, chunk_length_s):
++    """Start second of each detection window, in file order. Windows are spread from 10% of the
++    file to just before 90%; a file no longer than one window (or of unknown length, duration 0)
++    gets a single window at the start."""
++    if duration <= chunk_length_s:
++        offsets = [0]
++    else:
++        usable_start = 0.1 * duration
++        usable_end = max(usable_start + chunk_length_s, 0.9 * duration - chunk_length_s)
++        if chunks <= 1:
++            offsets = [usable_start]
++        else:
++            step = (usable_end - usable_start) / (chunks - 1)
++            offsets = [usable_start + i * step for i in range(chunks)]
++    last = int(max(0, duration - chunk_length_s))
++    return [max(0, min(int(offset), last)) for offset in offsets]
++
++
++def detect_language_robust_task(path: str, chunks: int = 3, chunk_length_s: int = 30, track: Union[int, None] = None) -> dict:
++    """[PATCH 0011] Detect the language of several windows of a local file and vote.
++    [PATCH 0026] track picks one audio stream (0-based among the audio streams)."""
++    payload = {
++        "path": path,
++        "chunks": [],
++        "aggregate": {"language": "und", "n_agreeing": 0, "n_total": 0, "min_probability": 0.0},
++        "n_chunks_requested": chunks,
++        "n_chunks_extracted": 0,
++        "error": None,
++    }
++    try:
++        probe = ffmpeg.probe(path)
++        duration = float(probe.get('format', {}).get('duration', 0) or 0)
++        if duration <= 0:
++            for stream in probe.get('streams', []):
++                if stream.get('codec_type') == 'audio' and stream.get('duration'):
++                    duration = float(stream['duration'])
++                    break
++        start_model()
++        per_chunk = []
++        for offset in _subarr_robust_offsets(duration, chunks, chunk_length_s):
++            try:
++                audio_segment = extract_audio_segment_to_memory(path, offset, chunk_length_s, track=track)
++                if not audio_segment:
++                    per_chunk.append({"offset_s": offset, "language": "und", "probability": 0.0, "error": "extract_failed"})
++                    continue
++                # [PATCH 0031] detect_language() gives the real probability and runs no transcription.
++                fw_detected = model.detect_language(wav_bytes_to_numpy(audio_segment))
++                language = LanguageCode.from_string(_fw_language(fw_detected))
++                per_chunk.append({
++                    "offset_s": offset,
++                    "language": language.to_iso_639_1() or "und",
++                    "language_name": language.to_name(),
++                    "probability": _subarr_fw_probability(fw_detected) or 0.0,
++                })
++            except Exception as chunk_error:
++                per_chunk.append({"offset_s": offset, "language": "und", "probability": 0.0, "error": str(chunk_error)[:200]})
++        valid = [c for c in per_chunk if c["language"] != "und"]
++        if valid:
++            top_language, top_count = Counter(c["language"] for c in valid).most_common(1)[0]
++            payload["aggregate"] = {
++                "language": top_language,
++                "n_agreeing": top_count,
++                "n_total": len(valid),
++                "min_probability": min(c["probability"] for c in valid if c["language"] == top_language),
++            }
++        payload["chunks"] = per_chunk
++        payload["n_chunks_extracted"] = sum(1 for c in per_chunk if not c.get("error"))
++        aggregate = payload["aggregate"]
++        logging.info(
++            f"Robust detect on {path}: agree={aggregate['n_agreeing']}/{aggregate['n_total']} -> "
++            f"{aggregate['language']} (min_prob={aggregate['min_probability']:.3f})"
++        )
++    except Exception as e:
++        logging.error(f"detect_language_robust failed for {path}: {e}", exc_info=True)
++        payload["error"] = str(e)[:300]
++    finally:
++        delete_model()
++    return payload
++
++
++@app.post("/detect_language_robust")
++def detect_language_robust(
++    path: Union[str, None] = Query(default=None),
++    chunks: int = Query(default=3, ge=1, le=10),
++    chunk_length_s: int = Query(default=30, ge=5, le=120),
++    track: Union[int, None] = Query(default=None, ge=0, le=31),
++):
++    """[PATCH 0011] Multi-window language detection for a local file. Synchronous: the request
++    blocks until every window is done."""
++    if not path or not path.strip():
++        return JSONResponse({"error": "path is required"}, status_code=400)
++    mapped = path_mapping(path.strip())
++    # [PATCH 0025] The path comes from an unauthenticated caller.
++    if not path_is_allowed(mapped):
++        return JSONResponse({"error": "path is outside the allowed media root"}, status_code=403)
++    if transcribe_backend == 'whispercpp':
++        return JSONResponse({"error": "robust language detection needs the faster-whisper backend"}, status_code=501)
++    # [PATCH 0054] Counted as a direct task, so a cleanup cannot unload the model under it.
++    try:
++        with direct_task_claim():
++            return detect_language_robust_task(mapped, chunks=chunks, chunk_length_s=chunk_length_s, track=track)
++    finally:
++        # The task's own delete_model() ran while the claim was held and scheduled nothing.
++        delete_model()
++
++
++def extract_audio_segment_to_memory(input_file, start_time, duration, track=None):
+     """
+     Extract a segment of audio from input_file, starting at start_time for duration seconds.
+     
+@@ -2224,10 +2367,15 @@ def extract_audio_segment_to_memory(input_file, start_time, duration):
+         logging.info(f"Extracting audio from: {input_stream}, start_time: {start_time}, duration: {duration}")
+ 
+         # Run FFmpeg to extract the desired segment
++        # [PATCH 0026] Mono, because the callers read the samples as one channel. With a track
++        # number, map that audio stream (0-based among the audio streams); without, ffmpeg picks.
++        out_kwargs = {"format": "wav", "acodec": "pcm_s16le", "ac": 1, "ar": 16000}
++        if track is not None:
++            out_kwargs["map"] = f"0:a:{track}"
+         out, _ = (
+             ffmpeg
+             .input(input_stream, ss=start_time, t=duration) # Set start time and duration
+-            .output('pipe:1', format='wav', acodec='pcm_s16le', ac=1, ar=16000)  # mono: faster-whisper reads raw samples
++            .output('pipe:1', **out_kwargs) # Output to pipe as WAV
+             .run(capture_stdout=True, capture_stderr=True, **input_kwargs)
+         )
+ 
+@@ -2793,6 +2941,21 @@ def _fw_language(detected) -> str:
+     return detected[0]
+ 
+ 
++def _subarr_fw_probability(detected):
++    """[PATCH 0008] The probability from faster-whisper's detect_language(), or None when the
++    result carries no usable one."""
++    try:
++        probability = float(detected[1])
++    except (IndexError, TypeError, ValueError):
++        return None
++    return probability if 0.0 <= probability <= 1.0 else None
++
++
++def _subarr_probability_text(probability) -> str:
++    """[PATCH 0008] How a detection probability reads in a log line."""
++    return "unknown" if probability is None else f"{probability:.2f}"
++
++
+ def _preload_cuda_libraries() -> None:
+     """Load torch's bundled CUDA libraries before faster-whisper uses the GPU.
+ 
+diff --git a/tests/subarr_port/test_asr_arena.py b/tests/subarr_port/test_asr_arena.py
+index accb4c9..66126ac 100644
+--- a/tests/subarr_port/test_asr_arena.py
++++ b/tests/subarr_port/test_asr_arena.py
+@@ -412,13 +412,9 @@ def test_e16_path_mapping(rig, monkeypatch):
+ 
+ def test_g1_capabilities():
+     body = fastapi.testclient.TestClient(subgen.app).get("/queue").json()
+-    assert body["capabilities"] == {
+-        "curated_language_prompts": True,
+-        "safe_decode_preset": True,
+-        "asr_arena": True,
+-        "asr_vanilla_base": True,
+-        "asr_detected_language": True,
+-    }
++    assert body["capabilities"]["asr_arena"] is True
++    assert body["capabilities"]["asr_vanilla_base"] is True
++    assert body["capabilities"]["asr_detected_language"] is True
+ 
+ 
+ # --- Reviewer additions ------------------------------------------------------
+diff --git a/tests/subarr_port/test_detection.py b/tests/subarr_port/test_detection.py
+new file mode 100644
+index 0000000..701e3b7
+--- /dev/null
++++ b/tests/subarr_port/test_detection.py
+@@ -0,0 +1,685 @@
++import os, sys
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
++import subgen
++
++import asyncio
++import logging
++import threading
++import types
++from unittest.mock import MagicMock, call
++
++import fastapi.testclient
++import pytest
++
++from language_code import LanguageCode
++
++
++JA = LanguageCode.from_string("ja")
++subgen.ffmpeg.probe = MagicMock()
++
++
++class _FakeDetector:
++    """model.detect_language() answers from a script; the last entry repeats. An Exception
++    entry is raised. Each call records the audio and the direct-task counter at that moment."""
++    def __init__(self, results):
++        self.results = list(results)
++        self.calls = []
++        self.counter_seen = []
++
++    def detect_language(self, audio):
++        self.calls.append(audio)
++        self.counter_seen.append(subgen.active_direct_tasks)
++        result = self.results[min(len(self.calls), len(self.results)) - 1]
++        if isinstance(result, Exception):
++            raise result
++        return result
++
++
++@pytest.fixture
++def rig(monkeypatch, tmp_path):
++    media = tmp_path / "media"
++    media.mkdir()
++    r = types.SimpleNamespace(media=media, extracts=[], extract_result=b"WAV", started=[], deleted=[],
++                              probe={"format": {"duration": "3600.0"}}, probed=[])
++    r.fake = _FakeDetector([("ja", 0.9712, [])])
++
++    def extract(path, start, duration, track=None):
++        r.extracts.append((path, start, duration, track))
++        return r.extract_result(len(r.extracts)) if callable(r.extract_result) else r.extract_result
++
++    def probe(path):
++        r.probed.append(path)
++        if isinstance(r.probe, Exception):
++            raise r.probe
++        return r.probe
++
++    monkeypatch.setattr(subgen, "model", r.fake)
++    monkeypatch.setattr(subgen, "start_model", lambda: r.started.append(1))
++    monkeypatch.setattr(subgen, "delete_model", lambda: r.deleted.append(1))
++    monkeypatch.setattr(subgen, "transcribe_backend", "faster-whisper")
++    monkeypatch.setattr(subgen, "extract_audio_segment_to_memory", extract)
++    monkeypatch.setattr(subgen, "extract_audio_segment_from_content", lambda content, start, length: b"WAV")
++    monkeypatch.setattr(subgen, "wav_bytes_to_numpy", lambda b: b)
++    monkeypatch.setattr(subgen.ffmpeg, "probe", probe)
++    monkeypatch.setattr(subgen, "force_detected_language_to", LanguageCode.NONE)
++    monkeypatch.setattr(subgen, "use_path_mapping", False)
++    monkeypatch.setattr(subgen, "_subgen_path_allowlist", [os.path.realpath(str(media))])
++    monkeypatch.setattr(subgen, "active_direct_tasks", 0)
++    r.client = fastapi.testclient.TestClient(subgen.app)
++    return r
++
++
++_REAL_DELETE_MODEL = subgen.delete_model
++
++
++def _real_cleanup(monkeypatch):
++    """Put the real delete_model() back, on an idle queue, and record each scheduled cleanup
++    with the direct-task counter at that moment."""
++    scheduled = []
++    monkeypatch.setattr(subgen, "delete_model", _REAL_DELETE_MODEL)
++    monkeypatch.setattr(subgen, "clear_vram_on_complete", True)
++    monkeypatch.setattr(subgen.task_queue, "is_idle", lambda: True)
++    monkeypatch.setattr(subgen, "schedule_model_cleanup", lambda: scheduled.append(subgen.active_direct_tasks))
++    return scheduled
++
++
++def _messages(caplog, level=logging.INFO):
++    return [rec.getMessage() for rec in caplog.records if rec.levelno == level]
++
++
++DEFAULT_AGG = {"language": "und", "n_agreeing": 0, "n_total": 0, "min_probability": 0.0}
++
++
++def _media_file(rig, name="a.mkv"):
++    path = rig.media / name
++    path.write_bytes(b"x")
++    return path
++
++
++def test_p1_fw_probability_reads_tuple():
++    assert subgen._subarr_fw_probability(("ja", 0.9712, [])) == 0.9712
++    assert subgen._subarr_fw_probability(("ja", 0.9712)) == 0.9712
++
++
++def test_p2_fw_probability_rejects_unusable_values():
++    for detected in (("ja",), ("ja", None), ("ja", "x"), None, ("ja", float("nan")),
++                     ("ja", float("inf")), ("ja", 1.5), ("ja", -0.1)):
++        assert subgen._subarr_fw_probability(detected) is None
++    assert subgen._subarr_fw_probability(("ja", 0)) == 0.0
++    assert subgen._subarr_fw_probability(("ja", 1)) == 1.0
++
++
++def test_p3_probability_text_formats():
++    assert subgen._subarr_probability_text(0.9712) == "0.97"
++    assert subgen._subarr_probability_text(None) == "unknown"
++    assert subgen._subarr_probability_text(0.0) == "0.00"
++    assert subgen._subarr_probability_text(1) == "1.00"
++
++
++def test_o1_offsets_spread_over_long_file():
++    assert subgen._subarr_robust_offsets(3600, 3, 30) == [360, 1785, 3210]
++
++
++def test_o2_offsets_short_or_unknown_duration_single_window():
++    assert subgen._subarr_robust_offsets(0, 3, 30) == [0]
++    assert subgen._subarr_robust_offsets(20, 3, 30) == [0]
++    assert subgen._subarr_robust_offsets(30, 3, 30) == [0]
++
++
++def test_o3_offsets_repeat_when_clamped():
++    assert subgen._subarr_robust_offsets(40, 3, 30) == [4, 10, 10]
++
++
++def test_o4_offsets_single_chunk():
++    assert subgen._subarr_robust_offsets(3600, 1, 30) == [360]
++
++
++def test_o5_offsets_medium_file():
++    assert subgen._subarr_robust_offsets(100, 3, 30) == [10, 35, 60]
++
++
++def test_o6_offsets_ten_chunks():
++    offsets = subgen._subarr_robust_offsets(3600, 10, 30)
++    assert len(offsets) == 10
++    assert offsets[0] == 360
++    assert offsets == sorted(offsets)
++    assert len(set(offsets)) == 10
++    assert offsets[-1] <= 3570
++
++
++def test_o7_offsets_just_over_one_window():
++    assert subgen._subarr_robust_offsets(31, 3, 30) == [1, 1, 1]
++
++
++def test_c1_claim_counts_nested_uses(monkeypatch):
++    monkeypatch.setattr(subgen, "active_direct_tasks", 0)
++    with subgen.direct_task_claim():
++        assert subgen.active_direct_tasks == 1
++        with subgen.direct_task_claim():
++            assert subgen.active_direct_tasks == 2
++        assert subgen.active_direct_tasks == 1
++    assert subgen.active_direct_tasks == 0
++
++
++def test_c2_claim_releases_on_exception(monkeypatch):
++    monkeypatch.setattr(subgen, "active_direct_tasks", 0)
++    with pytest.raises(RuntimeError, match="boom"):
++        with subgen.direct_task_claim():
++            raise RuntimeError("boom")
++    assert subgen.active_direct_tasks == 0
++
++
++def test_c3_claim_waits_for_cleanup_lock(monkeypatch):
++    monkeypatch.setattr(subgen, "active_direct_tasks", 0)
++    started = threading.Event()
++    entered = threading.Event()
++    leave = threading.Event()
++
++    def worker():
++        started.set()
++        with subgen.direct_task_claim():
++            entered.set()
++            leave.wait(5)
++
++    lock = subgen.model_cleanup_lock
++    lock.acquire()
++    thread = threading.Thread(target=worker, daemon=True)
++    try:
++        thread.start()
++        assert started.wait(5)
++        assert not entered.wait(0.3)
++        assert subgen.active_direct_tasks == 0
++        lock.release()
++        assert entered.wait(5)
++        assert subgen.active_direct_tasks == 1
++    finally:
++        leave.set()
++        thread.join(5)
++        if lock.locked():
++            lock.release()
++    assert subgen.active_direct_tasks == 0
++
++
++def test_c4_claim_does_not_hold_cleanup_lock(monkeypatch):
++    monkeypatch.setattr(subgen, "active_direct_tasks", 0)
++    with subgen.direct_task_claim():
++        assert subgen.model_cleanup_lock.acquire(blocking=False) is True
++        subgen.model_cleanup_lock.release()
++
++
++@pytest.fixture
++def fake_ffmpeg(monkeypatch):
++    fake = MagicMock()
++    fake.Error = subgen.ffmpeg.Error
++    fake.input.return_value.output.return_value.run.return_value = (b"WAV", b"")
++    monkeypatch.setattr(subgen, "ffmpeg", fake)
++    monkeypatch.setattr(subgen, "_media_duration", lambda p: 3600.0)
++    return fake
++
++
++def test_x1_extract_uses_mono_output(fake_ffmpeg):
++    assert subgen.extract_audio_segment_to_memory("/m/a.mkv", 100, 30) == b"WAV"
++    assert fake_ffmpeg.input.call_args == call("/m/a.mkv", ss=100, t=30)
++    assert fake_ffmpeg.input.return_value.output.call_args == call(
++        "pipe:1", format="wav", acodec="pcm_s16le", ac=1, ar=16000
++    )
++
++
++def test_x2_extract_maps_requested_track(fake_ffmpeg):
++    subgen.extract_audio_segment_to_memory("/m/a.mkv", 100, 30, track=2)
++    assert fake_ffmpeg.input.return_value.output.call_args == call(
++        "pipe:1", format="wav", acodec="pcm_s16le", ac=1, ar=16000, map="0:a:2"
++    )
++    subgen.extract_audio_segment_to_memory("/m/a.mkv", 100, 30, track=0)
++    assert fake_ffmpeg.input.return_value.output.call_args == call(
++        "pipe:1", format="wav", acodec="pcm_s16le", ac=1, ar=16000, map="0:a:0"
++    )
++
++
++def test_x3_extract_returns_none_on_ffmpeg_error(fake_ffmpeg):
++    fake_ffmpeg.input.return_value.output.return_value.run.side_effect = subgen.ffmpeg.Error(stderr=b"bad")
++    assert subgen.extract_audio_segment_to_memory("/m/a.mkv", 100, 30, track=1) is None
++
++
++def test_l1_task_logs_probability(rig, caplog):
++    caplog.set_level(logging.INFO)
++    task = subgen.detect_language_task("/m/a.mkv")
++    assert "Detected language: Japanese [probability: 0.97]" in _messages(caplog)
++    assert task["force_language"] is JA
++    assert rig.extracts == [("/m/a.mkv", subgen.detect_language_offset, int(subgen.detect_language_length), None)]
++
++
++def test_l2_task_logs_unknown_without_probability(rig, caplog):
++    caplog.set_level(logging.INFO)
++    rig.fake.results = [("ja",)]
++    subgen.detect_language_task("/m/a.mkv")
++    assert "Detected language: Japanese [probability: unknown]" in _messages(caplog)
++
++
++def test_l3_task_logs_unknown_on_whispercpp(rig, monkeypatch, caplog):
++    caplog.set_level(logging.INFO)
++    monkeypatch.setattr(subgen, "transcribe_backend", "whispercpp")
++    monkeypatch.setattr(subgen, "detect_language_whispercpp", lambda wav: "ja")
++    subgen.detect_language_task("/m/a.mkv")
++    assert "Detected language: Japanese [probability: unknown]" in _messages(caplog)
++    assert rig.fake.calls == []
++
++
++def test_l4_upload_worker_logs_probability(rig, caplog):
++    caplog.set_level(logging.INFO)
++    subgen.detect_language_from_upload({
++        "path": "detect-1",
++        "audio_content": b"x",
++        "encode": True,
++        "detect_lang_length": 30,
++        "detect_lang_offset": 0,
++        "result_container": None,
++    })
++    assert "Detected language: Japanese (ja) [probability: 0.97] - ID: detect-1" in _messages(caplog)
++
++
++def test_l7_upload_worker_logs_unknown_on_whispercpp(rig, monkeypatch, caplog):
++    caplog.set_level(logging.INFO)
++    monkeypatch.setattr(subgen, "transcribe_backend", "whispercpp")
++    monkeypatch.setattr(subgen, "detect_language_whispercpp", lambda wav: "ja")
++    subgen.detect_language_from_upload({
++        "path": "detect-1",
++        "audio_content": b"x",
++        "encode": True,
++        "detect_lang_length": 30,
++        "detect_lang_offset": 0,
++        "result_container": None,
++    })
++    assert "Detected language: Japanese (ja) [probability: unknown] - ID: detect-1" in _messages(caplog)
++    assert rig.fake.calls == []
++
++
++def test_l5_endpoint_logs_probability(rig, caplog):
++    caplog.set_level(logging.INFO)
++    response = rig.client.post("/detect-language", files={"audio_file": ("a.wav", b"abc")})
++    assert response.status_code == 200
++    assert response.json() == {"detected_language": "Japanese", "language_code": "ja"}
++    assert "Detect Language Result: Japanese (ja) [probability: 0.97]" in _messages(caplog)
++
++
++def test_l6_endpoint_logs_unknown_on_whispercpp(rig, monkeypatch, caplog):
++    caplog.set_level(logging.INFO)
++    monkeypatch.setattr(subgen, "transcribe_backend", "whispercpp")
++    monkeypatch.setattr(subgen, "detect_language_whispercpp", lambda wav: "ja")
++    response = rig.client.post("/detect-language", files={"audio_file": ("a.wav", b"abc")})
++    assert response.status_code == 200
++    assert response.json() == {"detected_language": "Japanese", "language_code": "ja"}
++    assert "Detect Language Result: Japanese (ja) [probability: unknown]" in _messages(caplog)
++
++
++class _RecordingClaim:
++    """Stands in for direct_task_claim; records where it was entered."""
++    def __init__(self):
++        self.entered = []
++        self.exited = 0
++
++    def __call__(self):
++        return self
++
++    def __enter__(self):
++        try:
++            asyncio.get_running_loop()
++            self.entered.append("loop")
++        except RuntimeError:
++            self.entered.append("thread")
++
++    def __exit__(self, *exc):
++        self.exited += 1
++        return False
++
++
++def test_d1_endpoint_counts_the_direct_task(rig):
++    response = rig.client.post("/detect-language", files={"audio_file": ("a.wav", b"abc")})
++    assert response.status_code == 200
++    assert rig.fake.counter_seen == [1]
++    assert subgen.active_direct_tasks == 0
++
++
++def test_d2_endpoint_releases_claim_on_error(rig):
++    rig.fake.results = [RuntimeError("boom")]
++    response = rig.client.post("/detect-language", files={"audio_file": ("a.wav", b"abc")})
++    assert response.status_code == 200
++    assert response.json() == {"detected_language": "Unknown", "language_code": "und", "status": "error"}
++    assert subgen.active_direct_tasks == 0
++
++
++def test_d3_endpoint_takes_claim_in_thread(rig, monkeypatch):
++    claim = _RecordingClaim()
++    monkeypatch.setattr(subgen, "direct_task_claim", claim)
++    response = rig.client.post("/detect-language", files={"audio_file": ("a.wav", b"abc")})
++    assert response.status_code == 200
++    assert claim.entered == ["thread"]
++    assert claim.exited == 1
++
++
++def test_d4_endpoint_empty_upload_takes_no_claim(rig, monkeypatch):
++    claim = _RecordingClaim()
++    monkeypatch.setattr(subgen, "direct_task_claim", claim)
++    response = rig.client.post("/detect-language", files={"audio_file": ("a.wav", b"")})
++    assert response.json() == {"detected_language": "Unknown", "language_code": "und", "status": "error"}
++    assert claim.entered == []
++    assert claim.exited == 0
++    assert rig.fake.calls == []
++
++
++def test_d6_endpoint_schedules_cleanup_after_claim(rig, monkeypatch):
++    scheduled = _real_cleanup(monkeypatch)
++    response = rig.client.post("/detect-language", files={"audio_file": ("a.wav", b"abc")})
++    assert response.status_code == 200
++    assert scheduled == [0]
++
++
++def test_d5_endpoint_forced_language_takes_no_claim(rig, monkeypatch):
++    claim = _RecordingClaim()
++    monkeypatch.setattr(subgen, "direct_task_claim", claim)
++    monkeypatch.setattr(subgen, "force_detected_language_to", LanguageCode.from_string("en"))
++    response = rig.client.post("/detect-language", files={"audio_file": ("a.wav", b"abc")})
++    assert response.json() == {"detected_language": "English", "language_code": "en"}
++    assert claim.entered == []
++    assert rig.fake.calls == []
++
++
++def test_k1_task_carries_original_task_data(rig):
++    task = subgen.detect_language_task(
++        "/m/a.mkv",
++        original_task_data={"path": "/m/a.mkv", "type": "detect_language",
++                            "kwargs_override": {"beam_size": 2}, "plex_item_id": "7"},
++    )
++    assert task["type"] == "transcribe"
++    assert task["path"] == "/m/a.mkv"
++    assert task["force_language"] is JA
++    assert task["kwargs_override"] == {"beam_size": 2}
++    assert task["plex_item_id"] == "7"
++
++
++def test_r1_robust_task_reports_every_window(rig):
++    rig.fake.results = [("ja", 0.9, []), ("ja", 0.8, []), ("ja", 0.95, [])]
++    payload = subgen.detect_language_robust_task("/m/a.mkv")
++    assert payload == {
++        "path": "/m/a.mkv",
++        "chunks": [
++            {"offset_s": 360, "language": "ja", "language_name": "Japanese", "probability": 0.9},
++            {"offset_s": 1785, "language": "ja", "language_name": "Japanese", "probability": 0.8},
++            {"offset_s": 3210, "language": "ja", "language_name": "Japanese", "probability": 0.95},
++        ],
++        "aggregate": {"language": "ja", "n_agreeing": 3, "n_total": 3, "min_probability": 0.8},
++        "n_chunks_requested": 3,
++        "n_chunks_extracted": 3,
++        "error": None,
++    }
++    assert rig.extracts == [("/m/a.mkv", 360, 30, None), ("/m/a.mkv", 1785, 30, None),
++                            ("/m/a.mkv", 3210, 30, None)]
++    assert rig.probed == ["/m/a.mkv"]
++    assert rig.fake.calls == [b"WAV", b"WAV", b"WAV"]
++
++
++def test_r2_robust_task_majority_wins(rig):
++    rig.fake.results = [("ja", 0.9, []), ("en", 0.4, []), ("ja", 0.7, [])]
++    payload = subgen.detect_language_robust_task("/m/a.mkv")
++    assert payload["aggregate"] == {"language": "ja", "n_agreeing": 2, "n_total": 3, "min_probability": 0.7}
++
++
++def test_r3_robust_task_tie_goes_to_first_heard(rig):
++    rig.fake.results = [("en", 0.5, []), ("ja", 0.9, [])]
++    payload = subgen.detect_language_robust_task("/m/a.mkv", chunks=2)
++    assert payload["aggregate"] == {"language": "en", "n_agreeing": 1, "n_total": 2, "min_probability": 0.5}
++    assert [chunk["offset_s"] for chunk in payload["chunks"]] == [360, 3210]
++
++
++def test_r4_robust_task_handles_failed_extraction(rig):
++    rig.extract_result = lambda n: None if n == 2 else b"WAV"
++    payload = subgen.detect_language_robust_task("/m/a.mkv")
++    assert payload["chunks"][1] == {"offset_s": 1785, "language": "und", "probability": 0.0,
++                                    "error": "extract_failed"}
++    assert len(rig.fake.calls) == 2
++    assert payload["aggregate"]["n_total"] == 2
++    assert payload["n_chunks_extracted"] == 2
++    assert payload["error"] is None
++
++
++def test_r5_robust_task_handles_detection_error(rig):
++    rig.fake.results = [("ja", 0.9, []), RuntimeError("boom"), ("ja", 0.7, [])]
++    payload = subgen.detect_language_robust_task("/m/a.mkv")
++    assert payload["chunks"][1] == {"offset_s": 1785, "language": "und", "probability": 0.0,
++                                    "error": "boom"}
++    assert payload["aggregate"] == {"language": "ja", "n_agreeing": 2, "n_total": 2, "min_probability": 0.7}
++    assert payload["error"] is None
++
++
++def test_r6_robust_task_handles_no_audio(rig):
++    rig.extract_result = None
++    payload = subgen.detect_language_robust_task("/m/a.mkv")
++    assert len(payload["chunks"]) == 3
++    assert all(chunk["error"] == "extract_failed" for chunk in payload["chunks"])
++    assert payload["aggregate"] == DEFAULT_AGG
++    assert payload["n_chunks_extracted"] == 0
++    assert payload["error"] is None
++    assert rig.fake.calls == []
++
++
++def test_r7_robust_task_reports_probe_error(rig, caplog):
++    caplog.set_level(logging.INFO)
++    rig.probe = RuntimeError("no such file")
++    payload = subgen.detect_language_robust_task("/m/a.mkv")
++    assert payload["error"] == "no such file"
++    assert payload["chunks"] == []
++    assert payload["aggregate"] == DEFAULT_AGG
++    assert payload["n_chunks_extracted"] == 0
++    assert rig.started == []
++    assert rig.deleted == [1]
++    errors = _messages(caplog, logging.ERROR)
++    assert len(errors) == 1
++    assert errors[0].startswith("detect_language_robust failed for /m/a.mkv: ")
++
++
++def test_r8_robust_task_falls_back_to_stream_duration(rig):
++    rig.probe = {"format": {}, "streams": [{"codec_type": "video", "duration": "999"},
++                                           {"codec_type": "audio", "duration": "120.0"}]}
++    payload = subgen.detect_language_robust_task("/m/a.mkv")
++    assert [chunk["offset_s"] for chunk in payload["chunks"]] == [12, 45, 78]
++
++
++def test_r9_robust_task_unknown_duration_single_window(rig):
++    rig.probe = {}
++    payload = subgen.detect_language_robust_task("/m/a.mkv")
++    assert len(payload["chunks"]) == 1
++    assert payload["chunks"][0]["offset_s"] == 0
++    assert payload["n_chunks_requested"] == 3
++
++
++def test_r10_robust_task_passes_track(rig):
++    subgen.detect_language_robust_task("/m/a.mkv", track=2)
++    assert [entry[-1] for entry in rig.extracts] == [2, 2, 2]
++
++
++def test_r11_robust_task_reports_unknown_language_code(rig):
++    rig.fake.results = [("zz", 0.9, [])]
++    payload = subgen.detect_language_robust_task("/m/a.mkv", chunks=1)
++    assert payload["chunks"][0] == {"offset_s": 360, "language": "und", "language_name": None,
++                                    "probability": 0.9}
++    assert payload["aggregate"] == DEFAULT_AGG
++    assert payload["n_chunks_extracted"] == 1
++
++
++def test_r12_robust_task_missing_probability_is_zero(rig):
++    rig.fake.results = [("ja",)]
++    payload = subgen.detect_language_robust_task("/m/a.mkv", chunks=1)
++    assert payload["chunks"][0]["probability"] == 0.0
++    assert payload["aggregate"]["min_probability"] == 0.0
++    assert payload["aggregate"]["language"] == "ja"
++
++
++def test_r13_robust_task_starts_and_deletes_model(rig, monkeypatch):
++    subgen.detect_language_robust_task("/m/a.mkv")
++    assert rig.started == [1]
++    assert rig.deleted == [1]
++
++    rig.deleted.clear()
++    rig.fake.calls.clear()
++
++    def fail_to_load():
++        raise RuntimeError("load failed")
++
++    monkeypatch.setattr(subgen, "start_model", fail_to_load)
++    payload = subgen.detect_language_robust_task("/m/a.mkv")
++    assert payload["error"] == "load failed"
++    assert payload["chunks"] == []
++    assert rig.deleted == [1]
++    assert rig.fake.calls == []
++
++
++def test_r14_robust_task_truncates_errors(rig):
++    rig.fake.results = [RuntimeError("x" * 500)]
++    payload = subgen.detect_language_robust_task("/m/a.mkv")
++    assert payload["chunks"][0]["error"] == "x" * 200
++
++    rig.probe = RuntimeError("y" * 500)
++    payload = subgen.detect_language_robust_task("/m/a.mkv")
++    assert payload["error"] == "y" * 300
++
++
++def test_r15_robust_task_logs_aggregate(rig, caplog):
++    caplog.set_level(logging.INFO)
++    rig.fake.results = [("ja", 0.9, []), ("ja", 0.8, []), ("ja", 0.95, [])]
++    subgen.detect_language_robust_task("/m/a.mkv")
++    assert "Robust detect on /m/a.mkv: agree=3/3 -> ja (min_prob=0.800)" in _messages(caplog)
++
++
++def test_n1_robust_endpoint_returns_task_payload(rig):
++    path = _media_file(rig)
++    response = rig.client.post("/detect_language_robust", params={"path": str(path)})
++    assert response.status_code == 200
++    assert response.json() == {
++        "path": str(path),
++        "chunks": [
++            {"offset_s": 360, "language": "ja", "language_name": "Japanese", "probability": 0.9712},
++            {"offset_s": 1785, "language": "ja", "language_name": "Japanese", "probability": 0.9712},
++            {"offset_s": 3210, "language": "ja", "language_name": "Japanese", "probability": 0.9712},
++        ],
++        "aggregate": {"language": "ja", "n_agreeing": 3, "n_total": 3, "min_probability": 0.9712},
++        "n_chunks_requested": 3,
++        "n_chunks_extracted": 3,
++        "error": None,
++    }
++    assert rig.fake.counter_seen == [1, 1, 1]
++    assert subgen.active_direct_tasks == 0
++
++
++def test_n2_robust_endpoint_requires_path(rig):
++    for params in ({}, {"path": ""}, {"path": "   "}):
++        response = rig.client.post("/detect_language_robust", params=params)
++        assert response.status_code == 400
++        assert response.json() == {"error": "path is required"}
++    assert rig.probed == []
++
++
++def test_n3_robust_endpoint_rejects_path_outside_root(rig, tmp_path):
++    other = tmp_path / "other"
++    other.mkdir()
++    path = other / "a.mkv"
++    path.write_bytes(b"x")
++    response = rig.client.post("/detect_language_robust", params={"path": str(path)})
++    assert response.status_code == 403
++    assert response.json() == {"error": "path is outside the allowed media root"}
++    assert rig.probed == []
++    assert rig.fake.calls == []
++    assert subgen.active_direct_tasks == 0
++
++
++def test_n4_robust_endpoint_validates_parameters(rig):
++    path = str(_media_file(rig))
++    for params in ({"path": path, "chunks": 0}, {"path": path, "chunks": 11},
++                   {"path": path, "chunk_length_s": 4}, {"path": path, "chunk_length_s": 121},
++                   {"path": path, "track": -1}, {"path": path, "track": 32},
++                   {"path": path, "chunks": "x"}):
++        response = rig.client.post("/detect_language_robust", params=params)
++        assert response.status_code == 422
++        assert rig.probed == []
++    for params in ({"path": path, "chunks": 10}, {"path": path, "chunk_length_s": 5},
++                   {"path": path, "chunk_length_s": 120}, {"path": path, "track": 31},
++                   {"path": path, "track": 0}):
++        response = rig.client.post("/detect_language_robust", params=params)
++        assert response.status_code == 200
++
++
++def test_n5_robust_endpoint_maps_path(rig, monkeypatch):
++    monkeypatch.setattr(subgen, "use_path_mapping", True)
++    monkeypatch.setattr(subgen, "path_mapping_from", "/x")
++    monkeypatch.setattr(subgen, "path_mapping_to", str(rig.media))
++    response = rig.client.post("/detect_language_robust", params={"path": "/x/a.mkv"})
++    assert response.status_code == 200
++    mapped = str(rig.media) + "/a.mkv"
++    assert response.json()["path"] == mapped
++    assert all(entry[0] == mapped for entry in rig.extracts)
++
++
++def test_n6_robust_endpoint_strips_path(rig):
++    path = str(_media_file(rig))
++    response = rig.client.post("/detect_language_robust", params={"path": " " + path + " "})
++    assert response.status_code == 200
++    assert response.json()["path"] == path
++
++
++def test_n7_robust_endpoint_rejects_whispercpp(rig, monkeypatch, tmp_path):
++    monkeypatch.setattr(subgen, "transcribe_backend", "whispercpp")
++    path = _media_file(rig)
++    response = rig.client.post("/detect_language_robust", params={"path": str(path)})
++    assert response.status_code == 501
++    assert response.json() == {"error": "robust language detection needs the faster-whisper backend"}
++    assert rig.probed == []
++    assert subgen.active_direct_tasks == 0
++
++    other = tmp_path / "other"
++    other.mkdir()
++    outside = other / "a.mkv"
++    outside.write_bytes(b"x")
++    response = rig.client.post("/detect_language_robust", params={"path": str(outside)})
++    assert response.status_code == 403
++
++
++def test_n8_robust_endpoint_reports_probe_error(rig):
++    path = _media_file(rig)
++    rig.probe = RuntimeError("no such file")
++    response = rig.client.post("/detect_language_robust", params={"path": str(path)})
++    assert response.status_code == 200
++    assert response.json()["error"] == "no such file"
++    assert response.json()["chunks"] == []
++    assert subgen.active_direct_tasks == 0
++
++
++def test_n9_robust_endpoint_uses_chunk_parameters(rig):
++    path = str(_media_file(rig))
++    response = rig.client.post("/detect_language_robust",
++                               params={"path": path, "chunks": 2, "chunk_length_s": 10, "track": 1})
++    assert response.status_code == 200
++    assert rig.extracts == [(path, 360, 10, 1), (path, 3230, 10, 1)]
++    assert response.json()["n_chunks_requested"] == 2
++
++
++def test_n10_robust_endpoint_releases_claim_on_failure(rig, monkeypatch):
++    def explode(*args, **kwargs):
++        raise RuntimeError("x")
++
++    monkeypatch.setattr(subgen, "detect_language_robust_task", explode)
++    client = fastapi.testclient.TestClient(subgen.app, raise_server_exceptions=False)
++    response = client.post("/detect_language_robust", params={"path": str(_media_file(rig))})
++    assert response.status_code == 500
++    assert subgen.active_direct_tasks == 0
++
++
++def test_n11_robust_endpoint_schedules_cleanup_after_claim(rig, monkeypatch):
++    scheduled = _real_cleanup(monkeypatch)
++    response = rig.client.post("/detect_language_robust", params={"path": str(_media_file(rig))})
++    assert response.status_code == 200
++    assert scheduled == [0]
++
++
++def test_g1_queue_advertises_detection_capabilities():
++    body = fastapi.testclient.TestClient(subgen.app).get("/queue").json()
++    assert body["capabilities"]["robust_language_detection"] is True
++    assert body["capabilities"]["detect_language_track"] is True
+diff --git a/tests/subarr_port/test_queue_contract.py b/tests/subarr_port/test_queue_contract.py
+index 3b559a8..7fd30ac 100644
+--- a/tests/subarr_port/test_queue_contract.py
++++ b/tests/subarr_port/test_queue_contract.py
+@@ -26,7 +26,7 @@ LANDED_TOP_LEVEL = [
+     "subarr_subgen_release_tag",
+     "capabilities",
+ ]
+-LANDED_CAPABILITIES = {"curated_language_prompts", "safe_decode_preset", "asr_arena", "asr_vanilla_base", "asr_detected_language"}
++LANDED_CAPABILITIES = {"curated_language_prompts", "safe_decode_preset", "asr_arena", "asr_vanilla_base", "asr_detected_language", "robust_language_detection", "detect_language_track"}
+ 
+ 
+ def _json_type(value):

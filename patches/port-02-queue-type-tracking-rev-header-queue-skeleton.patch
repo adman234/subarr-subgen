@@ -1,0 +1,457 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Mon, 7 Dec 2026 19:56:51 +1100
+Subject: [PATCH 02/18] 0007: queue type tracking, patch-rev header and GET
+ /queue skeleton
+
+Adds subarr_subgen_patch_rev (v5.0) and subarr_subgen_release_tag, tracks each
+queued task's type in the queue's own membership maps, and serves GET /queue
+with an empty capabilities object that later patches fill. Upstream's getters
+and queue persistence behave as before.
+---
+ subgen.py                                |  47 +++-
+ tests/subarr_port/test_queue_contract.py | 332 +++++++++++++++++++++++
+ 2 files changed, 373 insertions(+), 6 deletions(-)
+ create mode 100644 tests/subarr_port/test_queue_contract.py
+
+diff --git a/subgen.py b/subgen.py
+index 35d91d3..b69e820 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -1,4 +1,7 @@
+ subgen_version = '2026.12.4'
++# [PATCH 0007] subarr-subgen patch-stack revision, surfaced on GET /queue so subarr
++# can tell this build from vanilla McCloudS/subgen and from older patch stacks.
++subarr_subgen_patch_rev = 'v5.0'
+ 
+ """
+ ENVIRONMENT VARIABLES DOCUMENTATION
+@@ -127,6 +130,11 @@ plexserver = get_env_with_fallback('PLEX_SERVER', 'PLEXSERVER', 'http://192.168.
+ jellyfintoken = get_env_with_fallback('JELLYFIN_TOKEN', 'JELLYFINTOKEN', 'token here')
+ jellyfinserver = get_env_with_fallback('JELLYFIN_SERVER', 'JELLYFINSERVER', 'http://192.168.1.111:8096')
+ 
++# [PATCH 0007] The GHCR release tag baked at build time (Dockerfile ARG RELEASE_TAG ->
++# ENV SUBARR_SUBGEN_RELEASE_TAG). 'dev' on local builds. Lives here, not beside
++# subarr_subgen_patch_rev, because os is not imported until after the header block.
++subarr_subgen_release_tag = os.getenv('SUBARR_SUBGEN_RELEASE_TAG', 'dev')
++
+ # Whisper Configuration
+ whisper_model = os.getenv('WHISPER_MODEL', 'medium')
+ _whisper_threads_env = os.getenv('WHISPER_THREADS', '').strip()
+@@ -391,8 +399,8 @@ class DeduplicatedQueue(queue.PriorityQueue):
+     restore_queue() can queue them again after a restart."""
+     def __init__(self, persist_path: str = None):
+         super().__init__()
+-        self._queued = set()     # Tracks task IDs waiting in queue
+-        self._processing = set() # Tracks task IDs currently being handled
++        self._queued = {}      # [PATCH 0007] path -> task type, waiting in queue
++        self._processing = {}  # [PATCH 0007] path -> task type, held by a worker
+         self._lock = Lock()
+         self._persist_path = persist_path or None
+         self._persisted = {}     # path -> record, in queue order
+@@ -423,7 +431,7 @@ class DeduplicatedQueue(queue.PriorityQueue):
+                 
+                 # PriorityQueue requires a tuple: (priority, tie_breaker, item)
+                 super().put((priority, time.time(), item), block, timeout)
+-                self._queued.add(task_id)
++                self._queued[task_id] = task_type
+                 rec = _persist_record(item) if self._persist_path else None
+                 if rec is not None:
+                     self._persisted[task_id] = rec
+@@ -436,14 +444,13 @@ class DeduplicatedQueue(queue.PriorityQueue):
+         priority, timestamp, item = super().get(block, timeout)
+         with self._lock:
+             task_id = item["path"]
+-            self._queued.discard(task_id)
+-            self._processing.add(task_id)
++            self._processing[task_id] = self._queued.pop(task_id, item.get("type", "transcribe"))
+         return item
+ 
+     def mark_done(self, item):
+         with self._lock:
+             task_id = item["path"]
+-            self._processing.discard(task_id)
++            self._processing.pop(task_id, None)
+             if self._persisted.pop(task_id, None) is not None:
+                 self._save()
+ 
+@@ -478,6 +485,16 @@ class DeduplicatedQueue(queue.PriorityQueue):
+         with self._lock:
+             return list(self._processing)
+ 
++    def get_queued_rows(self):
++        """[PATCH 0007] Queued tasks as [{"path", "type"}], in put order."""
++        with self._lock:
++            return [{"path": p, "type": t} for p, t in self._queued.items()]
++
++    def get_processing_rows(self):
++        """[PATCH 0007] Tasks a worker holds, as [{"path", "type"}], in the order they were taken."""
++        with self._lock:
++            return [{"path": p, "type": t} for p, t in self._processing.items()]
++
+ # Start queue
+ task_queue = DeduplicatedQueue(persist_path=queue_file)
+ 
+@@ -1176,6 +1193,24 @@ def status():
+     import faster_whisper
+     return {"version": f"Subgen {subgen_version}, faster-whisper {faster_whisper.__version__} ({docker_status})"}
+ 
++# [PATCH 0007] GET /queue -- queue introspection and capability detection for subarr.
++# Each later patch adds its own key to "capabilities" in the commit that adds the feature.
++@app.get("/queue")
++def queue_status():
++    queued = task_queue.get_queued_rows()
++    processing = task_queue.get_processing_rows()
++    return {
++        "queued": queued,
++        "processing": processing,
++        "queued_count": len(queued),
++        "processing_count": len(processing),
++        "idle": task_queue.is_idle(),
++        "version": subgen_version,
++        "subarr_subgen_patch_rev": subarr_subgen_patch_rev,
++        "subarr_subgen_release_tag": subarr_subgen_release_tag,
++        "capabilities": {},
++    }
++
+ @app.post("/tautulli")
+ def receive_tautulli_webhook(
+         source: Union[str, None] = Header(None),
+diff --git a/tests/subarr_port/test_queue_contract.py b/tests/subarr_port/test_queue_contract.py
+new file mode 100644
+index 0000000..11585ce
+--- /dev/null
++++ b/tests/subarr_port/test_queue_contract.py
+@@ -0,0 +1,332 @@
++import os, sys
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
++import subgen
++
++import json
++import queue
++import subprocess
++import time
++
++import fastapi.testclient
++import pytest
++
++BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++FIXTURE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "queue_contract_r22.json")
++with open(FIXTURE_PATH, encoding="utf-8") as _fixture_file:
++    FIXTURE = json.load(_fixture_file)
++
++LANDED_TOP_LEVEL = [
++    "queued",
++    "processing",
++    "queued_count",
++    "processing_count",
++    "idle",
++    "version",
++    "subarr_subgen_patch_rev",
++    "subarr_subgen_release_tag",
++    "capabilities",
++]
++LANDED_CAPABILITIES = set()
++
++
++def _json_type(value):
++    if value is None:
++        return "null"
++    if isinstance(value, bool):
++        return "bool"
++    if isinstance(value, int):
++        return "int"
++    if isinstance(value, str):
++        return "str"
++    if isinstance(value, list):
++        return "list"
++    if isinstance(value, dict):
++        return "dict"
++    raise AssertionError(f"unexpected value type: {type(value)!r}")
++
++
++def _type_accepted(value, spec):
++    return _json_type(value) in spec.split("|")
++
++
++def _task(path, task_type=None):
++    item = {"path": path, "transcribe_or_translate": "transcribe", "force_language": None}
++    if task_type is not None:
++        item["type"] = task_type
++    return item
++
++
++class _ParkedQueue(subgen.DeduplicatedQueue):
++    def get(self, block=True, timeout=None):
++        time.sleep(0.05)
++        raise queue.Empty
++
++
++def _client():
++    return fastapi.testclient.TestClient(subgen.app)
++
++
++def _run_child(extra_env, remove=()):
++    env = os.environ.copy()
++    for key in remove:
++        env.pop(key, None)
++    env.update({"MONITOR": "False", "CONCURRENT_TRANSCRIPTIONS": "0", "TRANSCRIBE_FOLDERS": ""})
++    env.update(extra_env)
++    code = ("import runpy; runpy.run_path('tests/conftest.py'); "
++            "import subgen; print(repr(subgen.subarr_subgen_release_tag))")
++    return subprocess.run(
++        [sys.executable, "-c", code],
++        cwd=BASE_DIR,
++        env=env,
++        capture_output=True,
++        encoding="utf-8",
++        timeout=60,
++    )
++
++
++def test_t01_header():
++    assert subgen.subarr_subgen_patch_rev == 'v5.0'
++    with open(os.path.join(BASE_DIR, "subgen.py"), encoding="utf-8") as f:
++        first_line = f.readline()
++    assert first_line.startswith("subgen_version = ")
++
++
++def test_t02_release_tag_unset():
++    proc = _run_child({}, remove=("SUBARR_SUBGEN_RELEASE_TAG",))
++    assert proc.returncode == 0
++    assert proc.stdout.strip().splitlines()[-1] == "'dev'"
++
++
++def test_t03_release_tag_set():
++    proc = _run_child({"SUBARR_SUBGEN_RELEASE_TAG": "v2026.12.2-r1"})
++    assert proc.returncode == 0
++    assert proc.stdout.strip().splitlines()[-1] == "'v2026.12.2-r1'"
++
++    proc_empty = _run_child({"SUBARR_SUBGEN_RELEASE_TAG": ""})
++    assert proc_empty.returncode == 0
++    assert proc_empty.stdout.strip().splitlines()[-1] == "''"
++
++
++def test_t04_empty_endpoint(monkeypatch):
++    q = _ParkedQueue()
++    monkeypatch.setattr(subgen, "task_queue", q)
++    resp = _client().get("/queue")
++    assert resp.status_code == 200
++    assert resp.headers["content-type"].startswith("application/json")
++    body = resp.json()
++    assert list(body) == LANDED_TOP_LEVEL
++    assert body["queued"] == []
++    assert body["processing"] == []
++    assert body["queued_count"] == 0
++    assert body["processing_count"] == 0
++    assert body["idle"] is True
++    assert body["version"] == subgen.subgen_version
++
++
++def test_t05_types(monkeypatch):
++    q = _ParkedQueue()
++    monkeypatch.setattr(subgen, "task_queue", q)
++    body = _client().get("/queue").json()
++    for key in LANDED_TOP_LEVEL:
++        assert key in FIXTURE["top_level"]
++        assert _type_accepted(body[key], FIXTURE["top_level"][key])
++
++
++def test_t06_rows_mixed():
++    q = subgen.DeduplicatedQueue()
++    items = [
++        _task("/a.mkv", "transcribe"),
++        _task("/b.mkv", "detect_language"),
++        _task("/c.mkv", "asr"),
++        _task("/d.mkv"),
++    ]
++    for item in items:
++        q.put(item)
++    rows = q.get_queued_rows()
++    assert len(rows) == 4
++    assert [row["path"] for row in rows] == ["/a.mkv", "/b.mkv", "/c.mkv", "/d.mkv"]
++    for row in rows:
++        assert set(row) == {"path", "type"}
++    assert rows[3]["type"] == "transcribe"
++    assert q.is_idle() is False
++
++
++def test_t07_worker_takes_task():
++    q = subgen.DeduplicatedQueue()
++    items = [
++        _task("/a.mkv", "transcribe"),
++        _task("/b.mkv", "detect_language"),
++        _task("/c.mkv", "asr"),
++        _task("/d.mkv"),
++    ]
++    for item in items:
++        q.put(item)
++    got = q.get()
++    assert got["path"] == "/b.mkv"
++    assert q.get_processing_rows() == [{"path": "/b.mkv", "type": "detect_language"}]
++    assert [row["path"] for row in q.get_queued_rows()] == ["/a.mkv", "/c.mkv", "/d.mkv"]
++
++
++def test_t08_task_finishes():
++    q = subgen.DeduplicatedQueue()
++    items = [
++        _task("/a.mkv", "transcribe"),
++        _task("/b.mkv", "detect_language"),
++        _task("/c.mkv", "asr"),
++        _task("/d.mkv"),
++    ]
++    for item in items:
++        q.put(item)
++    got = q.get()
++    q.mark_done(got)
++    done_path = got["path"]
++    assert done_path not in [row["path"] for row in q.get_queued_rows()]
++    assert done_path not in [row["path"] for row in q.get_processing_rows()]
++    assert done_path not in q._queued
++    assert done_path not in q._processing
++    while q.get_queued_rows():
++        item = q.get()
++        q.mark_done(item)
++    assert q.is_idle() is True
++    assert q._queued == {}
++    assert q._processing == {}
++
++
++def test_t09_duplicate_put():
++    q = subgen.DeduplicatedQueue()
++    path = "/dup.mkv"
++    assert q.put(_task(path, "transcribe")) is True
++    assert q.put(_task(path, "detect_language")) is False
++    assert q.get_queued_rows() == [{"path": path, "type": "transcribe"}]
++    q.get()
++    assert q.put(_task(path, "transcribe")) is False
++    assert q.get_processing_rows() == [{"path": path, "type": "transcribe"}]
++    assert q.get_queued_rows() == []
++
++
++def test_t10_mark_done_never_put():
++    q = subgen.DeduplicatedQueue()
++    q.put(_task("/a.mkv", "transcribe"))
++    before = q.get_queued_rows()
++    q.mark_done(_task("/never.mkv", "transcribe"))
++    assert q.get_queued_rows() == before
++    assert q.get_processing_rows() == []
++
++
++def test_t11_upstream_getters_keep_type():
++    q = subgen.DeduplicatedQueue()
++    q.put(_task("/a.mkv", "transcribe"))
++    q.put(_task("/b.mkv", "transcribe"))
++    got = q.get()
++    queued = q.get_queued_tasks()
++    processing = q.get_processing_tasks()
++    assert isinstance(queued, list)
++    assert len(queued) == 1
++    assert isinstance(queued[0], str)
++    assert queued[0] == "/b.mkv"
++    assert isinstance(processing, list)
++    assert len(processing) == 1
++    assert isinstance(processing[0], str)
++    assert processing[0] == got["path"]
++
++
++def test_t12_path_fidelity(monkeypatch):
++    path = "/media/My Show (2024)/S01 E01 é中\\x.mkv"
++    q = _ParkedQueue()
++    monkeypatch.setattr(subgen, "task_queue", q)
++    q.put(_task(path, "transcribe"))
++    assert q.get_queued_rows()[0]["path"] == path
++    body = _client().get("/queue").json()
++    assert body["queued"][0]["path"] == path
++    assert body["queued_count"] == 1
++    assert body["idle"] is False
++
++
++def test_t13_persistence_unaffected(tmp_path):
++    q = subgen.DeduplicatedQueue(persist_path=str(tmp_path / "q.json"))
++    a = _task("/a.mkv", "transcribe")
++    b = _task("/b.mkv", "transcribe")
++    q.put(a)
++    time.sleep(0.01)
++    q.put(b)
++    with open(str(tmp_path / "q.json"), encoding="utf-8") as f:
++        assert json.load(f) == [subgen._persist_record(a), subgen._persist_record(b)]
++    got = q.get()
++    assert got == a
++    q.mark_done(a)
++    with open(str(tmp_path / "q.json"), encoding="utf-8") as f:
++        assert json.load(f) == [subgen._persist_record(b)]
++    assert q.get_queued_rows() == [{"path": "/b.mkv", "type": "transcribe"}]
++
++
++def test_t14_worker_fails_mid_task():
++    q = subgen.DeduplicatedQueue()
++    path = "/a.mkv"
++    q.put(_task(path, "detect_language"))
++    q.get()
++    assert q.get_processing_rows() == [{"path": path, "type": "detect_language"}]
++    assert q.is_idle() is False
++    assert q.put(_task(path, "transcribe")) is False
++
++
++def test_t15_detect_then_transcribe():
++    q = subgen.DeduplicatedQueue()
++    path = "/p.mkv"
++    q.put(_task(path, "detect_language"))
++    item = q.get()
++    q.mark_done(item)
++    assert q.put(_task(path, "transcribe")) is True
++    assert q.get_queued_rows() == [{"path": path, "type": "transcribe"}]
++    assert q.get_processing_rows() == []
++
++
++def test_t16_upload_task(tmp_path):
++    q1 = subgen.DeduplicatedQueue(persist_path=str(tmp_path / "q1.json"))
++    q1.put({"path": "upload-1", "type": "asr", "audio_content": b"x"})
++    assert q1.get_queued_rows() == [{"path": "upload-1", "type": "asr"}]
++    assert not os.path.exists(str(tmp_path / "q1.json"))
++
++    q2 = subgen.DeduplicatedQueue(persist_path=str(tmp_path / "q2.json"))
++    plain = _task("/plain.mkv", "transcribe")
++    q2.put(plain)
++    q2.put({"path": "/d.mkv", "type": "detect_language", "audio_content": b"x"})
++    rows = q2.get_queued_rows()
++    assert [row["path"] for row in rows] == ["/plain.mkv", "/d.mkv"]
++    with open(str(tmp_path / "q2.json"), encoding="utf-8") as f:
++        saved = json.load(f)
++    assert len(saved) == 1
++    assert saved[0]["path"] == "/plain.mkv"
++
++
++def test_t17_capability_set(monkeypatch):
++    q = _ParkedQueue()
++    monkeypatch.setattr(subgen, "task_queue", q)
++    body = _client().get("/queue").json()
++    assert body["capabilities"] == {}
++    assert set(body["capabilities"]) == LANDED_CAPABILITIES
++    assert LANDED_CAPABILITIES <= set(FIXTURE["capabilities"])
++
++
++def test_t19_endpoint_with_processing_row(monkeypatch):
++    q = _ParkedQueue()
++    monkeypatch.setattr(subgen, "task_queue", q)
++    q.put(_task("/a.mkv", "transcribe"))
++    q.put(_task("/b.mkv", "transcribe"))
++    q.put(_task("/c.mkv", "detect_language"))
++    taken = subgen.DeduplicatedQueue.get(q)
++    assert taken["path"] == "/c.mkv"
++    body = _client().get("/queue").json()
++    assert body["processing"] == [{"path": "/c.mkv", "type": "detect_language"}]
++    assert body["queued"] == [
++        {"path": "/a.mkv", "type": "transcribe"},
++        {"path": "/b.mkv", "type": "transcribe"},
++    ]
++    assert body["processing_count"] == 1
++    assert body["queued_count"] == 2
++    assert body["idle"] is False
++
++
++@pytest.mark.xfail(strict=True, raises=AssertionError, reason="port incomplete: families still to land")
++def test_t18_completeness_gate():
++    assert LANDED_CAPABILITIES == set(FIXTURE["capabilities"])
++    assert set(LANDED_TOP_LEVEL) == set(FIXTURE["top_level"])

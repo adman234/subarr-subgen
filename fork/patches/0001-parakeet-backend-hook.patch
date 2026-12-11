@@ -1,0 +1,32 @@
+From: adman234 fork <noreply@github.com>
+Subject: [FORK 0001] TRANSCRIBE_BACKEND=parakeet dispatch hook
+
+The fork's only edit to subgen for Parakeet. TRANSCRIBE_BACKEND=parakeet is
+accepted as a backend name and runs subgen's faster-whisper code path; in
+start_model() the WhisperModel(...) call then resolves to
+parakeet_backend.WhisperModel, which returns a model with faster-whisper's
+transcribe()/detect_language() API. Everything else lives in
+fork/parakeet_backend.py.
+
+diff --git a/subgen.py b/subgen.py
+index 83c2d98..a686724 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -200,6 +200,8 @@ def resolve_transcribe_backend(requested: str, cli_path: str) -> str:
+     has_cli = bool(shutil.which(cli_path))
+     if value in ('whispercpp', 'whisper.cpp', 'whisper-cpp', 'whisper_cpp'):
+         return 'whispercpp'
++    if value == 'parakeet':  # [FORK 0001] fork/parakeet_backend.py, runs on the faster-whisper path
++        return 'parakeet'
+     if value in ('faster-whisper', 'faster_whisper', 'fasterwhisper'):
+         if _module_available('faster_whisper') or not has_cli:
+             return 'faster-whisper'
+@@ -3326,6 +3328,8 @@ def start_model():
+             try:
+                 _preload_cuda_libraries()
+                 import faster_whisper
++                if transcribe_backend == 'parakeet':  # [FORK 0001] WhisperModel() below builds the Parakeet model
++                    import parakeet_backend as faster_whisper
+                 if not _model_on_disk() and _model_downloadable():
+                     logging.info(f"Model '{whisper_model}' is not in {model_location}: downloading it first, which can take several minutes")
+                     _set_model_load_state("downloading")

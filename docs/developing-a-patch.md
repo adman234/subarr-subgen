@@ -81,12 +81,15 @@ Bad reasons:
      -o ../patches/
    ```
 
-   This produces `patches/NNNN-<commit-subject-slug>.patch`. Rename it to
-   your canonical filename (e.g. `0008-my-new-thing.patch`).
+   This produces `patches/0001-<commit-subject-slug>.patch`. Rename it to
+   the next free name in `patches/series`. Since the 2026.12 port the files
+   are named `port-NN-<slug>.patch`, one per commit on upstream 2026.12.4
+   (e.g. `port-18-my-new-thing.patch`); the four-digit number at the start
+   of a patch SUBJECT names the pre-port patch it carries forward.
 
 7. Add to the series in order:
    ```bash
-   echo "0008-my-new-thing.patch" >> patches/series
+   echo "port-18-my-new-thing.patch" >> patches/series
    ```
 
 8. Reset the submodule (so we're back at the vanilla pin). Note this is

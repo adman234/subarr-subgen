@@ -16,10 +16,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   zizmor:
     # Blocking workflow-security audit — mirrors coaxk/subarr's gate so the
@@ -27,7 +23,6 @@ jobs:
     # images) can't silently regress.
     name: zizmor
     runs-on: ubuntu-latest
-    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,7 +38,6 @@ jobs:
   patches:
     name: apply + validate
     runs-on: ubuntu-latest
-    timeout-minutes: 60
     steps:
       - name: checkout (with submodules)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,6 +64,21 @@ jobs:
           python -m pip install --disable-pip-version-check pytest==9.0.3
           python -m pytest -q
 
+      # The 2026.12 port carries its behaviour tests INSIDE the patches
+      # (upstream/tests/subarr_port, beside upstream's own suite). pytest.ini
+      # keeps the step above out of upstream/, so without this step nothing in
+      # CI ran them. Same recipe as upstream's own test.yml: ffmpeg for
+      # test_probe_cache.py, the ML packages are stubbed by tests/conftest.py.
+      # The directory test is the guard against a patch set that lost them.
+      - name: patched tree test suite (upstream's tests plus the port's)
+        working-directory: upstream
+        run: |
+          test -d tests/subarr_port
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install --disable-pip-version-check -r requirements-test.txt
+          python -m pytest -q -p no:cacheprovider --timeout=60
+
       - name: upload patched subgen.py as artifact
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -82,7 +91,6 @@ jobs:
     name: docker build
     needs: patches
     runs-on: ubuntu-latest
-    timeout-minutes: 60
     steps:
       - name: checkout (with submodules)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -93,12 +101,13 @@ jobs:
       - name: docker buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: free disk space (torch cu128 + CUDA 12.8 base need headroom)
+      - name: free disk space (the CUDA base image needs headroom)
         run: |
-          # The default GH runner (~14 GB free) can't hold the cudnn-runtime
-          # base + torch cu128's nvidia-* CUDA wheels — the build dies with
-          # "No space left on device" on the torch install. Reclaim the
-          # preinstalled SDKs we never use (~25 GB). Mirrors release.yml. (#163)
+          # Added when the image carried torch and the default GH runner
+          # (~14 GB free) died with "No space left on device" (#163). The
+          # image no longer ships torch and is about 9.5 GB, but nobody has
+          # measured the build without this step, so it stays. Reclaims the
+          # preinstalled SDKs we never use (~25 GB). Mirrors release.yml.
           df -h /
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
                       /opt/hostedtoolcache/CodeQL /usr/local/.ghcup \

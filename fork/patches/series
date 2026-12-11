@@ -1,0 +1,4 @@
+# Fork patches, applied by fork/apply.sh AFTER upstream's patches/series.
+# Keep this list short: each line is an edit to a file the fork does not own.
+0001-parakeet-backend-hook.patch
+0002-webhook-written-language.patch

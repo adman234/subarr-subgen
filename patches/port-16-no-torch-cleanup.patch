@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Tue, 8 Dec 2026 18:40:20 +1100
+Subject: [PATCH 16/18] 0070: a missing torch is not an error when the CUDA
+ cache is emptied
+
+---
+ subgen.py                                  |  22 ++-
+ tests/subarr_port/test_no_torch_cleanup.py | 150 +++++++++++++++++++++
+ 2 files changed, 167 insertions(+), 5 deletions(-)
+ create mode 100644 tests/subarr_port/test_no_torch_cleanup.py
+
+diff --git a/subgen.py b/subgen.py
+index 98b2f94..34ba1d5 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -1436,8 +1436,7 @@ def _config_switch_locked(model_name, compute):
+                 model = None
+                 if transcribe_device.lower() == 'cuda':
+                     try:
+-                        import torch
+-                        torch.cuda.empty_cache()
++                        _empty_torch_cuda_cache()
+                     except Exception as e:
+                         logging.error(f"runtime config: clearing the CUDA cache failed: {e}")
+                 gc.collect()
+@@ -3371,6 +3370,20 @@ def _preload_cuda_libraries() -> None:
+         pass
+ 
+ 
++def _empty_torch_cuda_cache() -> bool:
++    """[PATCH 0070] Empty torch's CUDA cache when torch is installed, and say whether it was.
++    The image ships without torch, and a missing torch is not an error; a torch that is there
++    but cannot be imported still is."""
++    try:
++        import torch
++    except ModuleNotFoundError as e:
++        if e.name != "torch":
++            raise
++        return False
++    torch.cuda.empty_cache()
++    return True
++
++
+ def schedule_model_cleanup():
+     """Schedule model cleanup with a delay to allow concurrent requests.
+     
+@@ -3418,9 +3431,8 @@ def perform_model_cleanup():
+             
+             if transcribe_backend != 'whispercpp' and transcribe_device.lower() == 'cuda':
+                 try:
+-                    import torch
+-                    torch.cuda.empty_cache()
+-                    logging.debug("CUDA cache cleared.")
++                    if _empty_torch_cuda_cache():
++                        logging.debug("CUDA cache cleared.")
+                 except Exception as e:
+                     logging.error(f"Error clearing CUDA cache: {e}")
+         else:
+diff --git a/tests/subarr_port/test_no_torch_cleanup.py b/tests/subarr_port/test_no_torch_cleanup.py
+new file mode 100644
+index 0000000..b9be22a
+--- /dev/null
++++ b/tests/subarr_port/test_no_torch_cleanup.py
+@@ -0,0 +1,150 @@
++import os, sys
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
++import subgen
++
++import builtins
++import logging
++import types
++
++import pytest
++
++from .test_runtime_config import cfg, _FakeModel  # noqa: E402,F401
++
++
++def _fake_torch(calls, error=None):
++    def empty_cache():
++        calls.append(1)
++        if error is not None:
++            raise error
++    return types.SimpleNamespace(cuda=types.SimpleNamespace(empty_cache=empty_cache))
++
++
++def _broken_torch(monkeypatch, error):
++    monkeypatch.delitem(sys.modules, "torch", raising=False)
++    real_import = builtins.__import__
++
++    def fake(name, *args, **kwargs):
++        if name == "torch":
++            raise error
++        return real_import(name, *args, **kwargs)
++
++    monkeypatch.setattr(builtins, "__import__", fake)
++
++
++def _records(caplog, level):
++    return [rec.getMessage() for rec in caplog.records if rec.levelno == level]
++
++
++@pytest.fixture
++def cleanup(monkeypatch):
++    ns = types.SimpleNamespace(calls=[])
++    ns.fake = _FakeModel("medium")
++    monkeypatch.setattr(subgen, "model", ns.fake)
++    monkeypatch.setattr(subgen, "transcribe_backend", "faster-whisper")
++    monkeypatch.setattr(subgen, "transcribe_device", "cuda")
++    monkeypatch.setattr(subgen, "clear_vram_on_complete", True)
++    monkeypatch.setattr(subgen, "active_direct_tasks", 0)
++    monkeypatch.setattr(subgen, "task_queue", types.SimpleNamespace(is_idle=lambda: True))
++    monkeypatch.setattr(subgen, "model_cleanup_timer", None)
++    return ns
++
++
++def test_t1_the_helper_with_torch(monkeypatch):
++    calls = []
++    monkeypatch.setitem(sys.modules, "torch", _fake_torch(calls))
++    assert subgen._empty_torch_cuda_cache() is True
++    assert calls == [1]
++
++
++def test_t2_the_helper_without_torch(monkeypatch):
++    monkeypatch.setitem(sys.modules, "torch", None)
++    assert subgen._empty_torch_cuda_cache() is False
++
++
++def test_t3_the_helper_passes_on_an_error_from_torch(monkeypatch):
++    calls = []
++    monkeypatch.setitem(sys.modules, "torch", _fake_torch(calls, error=RuntimeError("boom")))
++    with pytest.raises(RuntimeError, match="boom"):
++        subgen._empty_torch_cuda_cache()
++    assert calls == [1]
++
++
++def test_t4_cleanup_without_torch_logs_no_error(cleanup, monkeypatch, caplog):
++    monkeypatch.setitem(sys.modules, "torch", None)
++    with caplog.at_level(logging.DEBUG):
++        subgen.perform_model_cleanup()
++    assert _records(caplog, logging.ERROR) == []
++    assert "CUDA cache cleared." not in _records(caplog, logging.DEBUG)
++    assert "Model unloaded from memory" in _records(caplog, logging.INFO)
++    assert cleanup.fake.unloads == 1
++    assert subgen.model is None
++
++
++def test_t5_cleanup_with_torch(cleanup, monkeypatch, caplog):
++    monkeypatch.setitem(sys.modules, "torch", _fake_torch(cleanup.calls))
++    with caplog.at_level(logging.DEBUG):
++        subgen.perform_model_cleanup()
++    assert cleanup.calls == [1]
++    assert "CUDA cache cleared." in _records(caplog, logging.DEBUG)
++    assert _records(caplog, logging.ERROR) == []
++
++
++def test_t6_cleanup_when_torch_raises(cleanup, monkeypatch, caplog):
++    monkeypatch.setitem(sys.modules, "torch", _fake_torch(cleanup.calls, error=RuntimeError("boom")))
++    with caplog.at_level(logging.DEBUG):
++        subgen.perform_model_cleanup()
++    assert _records(caplog, logging.ERROR) == ["Error clearing CUDA cache: boom"]
++    assert "CUDA cache cleared." not in _records(caplog, logging.DEBUG)
++
++
++@pytest.mark.parametrize("backend, device", [("faster-whisper", "cpu"), ("whispercpp", "cuda")])
++def test_t7_cleanup_never_asks_torch_off_cuda(cleanup, monkeypatch, backend, device):
++    monkeypatch.setitem(sys.modules, "torch", _fake_torch(cleanup.calls))
++    monkeypatch.setattr(subgen, "transcribe_backend", backend)
++    monkeypatch.setattr(subgen, "transcribe_device", device)
++    subgen.perform_model_cleanup()
++    assert cleanup.calls == []
++
++
++def test_t8_config_without_torch_logs_no_error(cfg, monkeypatch, caplog):
++    monkeypatch.setitem(sys.modules, "torch", None)
++    monkeypatch.setattr(subgen, "transcribe_device", "cuda")
++    fake = _FakeModel("medium")
++    monkeypatch.setattr(subgen, "model", fake)
++    with caplog.at_level(logging.DEBUG):
++        r = cfg.post(model="small")
++    assert r.status_code == 200
++    assert _records(caplog, logging.ERROR) == []
++    assert fake.unloads == 1
++
++
++def test_t9_config_when_torch_raises(cfg, monkeypatch, caplog):
++    calls = []
++    monkeypatch.setitem(sys.modules, "torch", _fake_torch(calls, error=RuntimeError("boom")))
++    monkeypatch.setattr(subgen, "transcribe_device", "cuda")
++    monkeypatch.setattr(subgen, "model", _FakeModel("medium"))
++    with caplog.at_level(logging.DEBUG):
++        r = cfg.post(model="small")
++    assert r.status_code == 200
++    assert calls == [1]
++    assert _records(caplog, logging.ERROR) == ["runtime config: clearing the CUDA cache failed: boom"]
++
++
++@pytest.mark.parametrize("error", [
++    ImportError("libcudnn.so.9: cannot open shared object file"),
++    ModuleNotFoundError("No module named 'sympy'", name="sympy"),
++    ModuleNotFoundError("No module named 'torch.cuda'", name="torch.cuda"),
++])
++def test_t10_the_helper_passes_on_a_torch_that_cannot_be_imported(monkeypatch, error):
++    _broken_torch(monkeypatch, error)
++    with pytest.raises(type(error)) as excinfo:
++        subgen._empty_torch_cuda_cache()
++    assert excinfo.value is error
++
++
++def test_t11_cleanup_logs_a_torch_that_cannot_be_imported(cleanup, monkeypatch, caplog):
++    _broken_torch(monkeypatch, ImportError("libcudnn.so.9: cannot open shared object file"))
++    with caplog.at_level(logging.DEBUG):
++        subgen.perform_model_cleanup()
++    assert _records(caplog, logging.ERROR) == ["Error clearing CUDA cache: libcudnn.so.9: cannot open shared object file"]
++    assert "CUDA cache cleared." not in _records(caplog, logging.DEBUG)

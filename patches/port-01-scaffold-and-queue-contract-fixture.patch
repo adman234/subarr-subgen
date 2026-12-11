@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Mon, 7 Dec 2026 19:49:33 +1100
+Subject: [PATCH 01/18] port scaffold: tests/subarr_port package and the r22
+ /queue contract fixture
+
+---
+ tests/subarr_port/__init__.py                 |  0
+ .../fixtures/queue_contract_r22.json          | 54 +++++++++++++++++++
+ 2 files changed, 54 insertions(+)
+ create mode 100644 tests/subarr_port/__init__.py
+ create mode 100644 tests/subarr_port/fixtures/queue_contract_r22.json
+
+diff --git a/tests/subarr_port/__init__.py b/tests/subarr_port/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/subarr_port/fixtures/queue_contract_r22.json b/tests/subarr_port/fixtures/queue_contract_r22.json
+new file mode 100644
+index 0000000..4aaba76
+--- /dev/null
++++ b/tests/subarr_port/fixtures/queue_contract_r22.json
+@@ -0,0 +1,54 @@
++{
++  "source": "GET /queue on the running subgen-next container (image v2026.08.1-r22, patch rev v4.42), captured 2026-12-07. JSON types only, no values. Keys and their order are the live response. The unions (str|null, bool|null) are from the patched pin source, where the live value was null at capture time.",
++  "top_level": {
++    "queued": "list",
++    "processing": "list",
++    "queued_count": "int",
++    "processing_count": "int",
++    "idle": "bool",
++    "version": "str",
++    "model": "str",
++    "compute_type": "str",
++    "config_switch": "dict",
++    "subarr_subgen_patch_rev": "str",
++    "subarr_subgen_release_tag": "str",
++    "capabilities": "dict"
++  },
++  "capabilities": {
++    "audio_language_override": "bool",
++    "skip_audio_languages": "list",
++    "transcribe_or_translate": "str",
++    "preferred_audio_languages": "list",
++    "force_detected_language_to": "str|null",
++    "subtitle_language_name": "str",
++    "detect_language_track": "bool",
++    "async_config": "bool",
++    "per_request_kwargs": "bool",
++    "per_request_task": "bool",
++    "asr_arena": "bool",
++    "asr_vanilla_base": "bool",
++    "asr_detected_language": "bool",
++    "queue_cancel": "bool",
++    "robust_language_detection": "bool",
++    "curated_language_prompts": "bool",
++    "safe_decode_preset": "bool",
++    "ignore_forced_subtitles": "bool",
++    "ignore_image_subtitles": "bool",
++    "bypass_skip": "bool",
++    "runtime_config": "bool",
++    "concurrent_transcriptions": "int",
++    "request_ignore_forced": "bool"
++  },
++  "config_switch": {
++    "state": "str",
++    "model": "str|null",
++    "compute_type": "str|null",
++    "reason": "str|null",
++    "detail": "str|null",
++    "rolled_back": "bool|null"
++  },
++  "queue_row": {
++    "path": "str",
++    "type": "str"
++  }
++}

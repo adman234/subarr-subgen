@@ -29,10 +29,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   bandit:
     name: bandit (scripts/)
@@ -41,7 +37,6 @@ jobs:
       contents: read
       security-events: write # upload-sarif (best-effort)
       actions: read
-    timeout-minutes: 80
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,7 +51,7 @@ jobs:
           bandit -r scripts/ -ll -ii --skip B101
       - if: always()
         continue-on-error: true   # code-scanning/GHAS not enabled on this private repo; don't red the job on upload (#163)
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: bandit.sarif
           category: bandit
@@ -72,7 +67,6 @@ jobs:
       # Pinned by digest (v1.142.0) — mutable tags on security tooling are the
       # trivy-action Mar-2026 tag-poisoning lesson. Same pin as coaxk/subarr.
       image: semgrep/semgrep@sha256:03402a5040a88a570dec58375ef1a19fa777dd61575afdc7d5527ddf308dd765
-    timeout-minutes: 80
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -87,7 +81,7 @@ jobs:
         run: semgrep ci --sarif --output=semgrep.sarif || true
       - if: always()
         continue-on-error: true   # code-scanning/GHAS not enabled on this private repo; don't red the job on upload (#163)
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: semgrep.sarif
           category: semgrep
@@ -99,14 +93,13 @@ jobs:
       contents: read
       security-events: write # upload-sarif (best-effort)
       actions: read
-    timeout-minutes: 80
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: free disk space (CUDA 12.8 base + torch cu128 need headroom)
+      - name: free disk space (the CUDA base image needs headroom)
         run: |
           # Same reclaim as release.yml — the trivy job builds the full image,
           # which the default runner's ~14 GB can't hold (#163).
@@ -169,8 +162,8 @@ jobs:
           exit-code: "0"
           ignore-unfixed: true
           trivyignores: .trivyignore.yaml
-          # The cu128 torch stack ships a ~2GB libtorch_cuda.so; trivy's
-          # default 5m deadline isn't enough to walk it and it dies with
+          # Set when the image carried torch's ~2GB libtorch_cuda.so: trivy's
+          # default 5m deadline was not enough to walk it and it died with
           # "context deadline exceeded" (#163 fallout). Give it room.
           timeout: "20m"
           # Vuln scan only — secret scanning a multi-GB CUDA image is slow
@@ -179,7 +172,7 @@ jobs:
           scanners: vuln
       - if: always()
         continue-on-error: true   # code-scanning/GHAS not enabled on this private repo; don't red the job on upload (#163)
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: trivy.sarif
           category: trivy

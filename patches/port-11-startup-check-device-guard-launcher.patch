@@ -1,0 +1,628 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Tue, 8 Dec 2026 03:06:30 +1100
+Subject: [PATCH 11/18] 0002, 0021, 0044, 0046: startup model check, device
+ guard, launcher never self-updates
+
+---
+ entrypoint.sh                            |  21 +++
+ launcher.py                              |  95 ++++++----
+ subgen.py                                |  23 +++
+ tests/subarr_port/test_startup_family.py | 182 +++++++++++++++++++
+ tests/test_launcher.py                   | 214 +++++++++++++++++++----
+ 5 files changed, 474 insertions(+), 61 deletions(-)
+ create mode 100644 tests/subarr_port/test_startup_family.py
+
+diff --git a/entrypoint.sh b/entrypoint.sh
+index 485df9a..98c4b66 100755
+--- a/entrypoint.sh
++++ b/entrypoint.sh
+@@ -1,5 +1,26 @@
+ #!/bin/bash
+ 
++# ----------------------------------------------------------------
++# [PATCH 0021] DEVICE GUARD: use the GPU if it is there.
++# Upstream defaults TRANSCRIBE_DEVICE=cpu, so a user who passes a GPU
++# to the container but never configures subgen transcribes on the CPU.
++# Fill ONLY unset vars: anything the user sets always wins. Never
++# touches WHISPER_MODEL. Runs before the non-root exec below, so the
++# exported vars apply on every exec path.
++# ----------------------------------------------------------------
++if [ -z "${TRANSCRIBE_DEVICE:-}" ]; then
++    if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
++        export TRANSCRIBE_DEVICE="cuda"
++        if [ -z "${COMPUTE_TYPE:-}" ]; then
++            # Safe floor; older cards need int8, which the user sets.
++            export COMPUTE_TYPE="float16"
++        fi
++        echo "[device-guard] GPU visible and TRANSCRIBE_DEVICE unset -> cuda (COMPUTE_TYPE=${COMPUTE_TYPE})"
++    else
++        echo "[device-guard] no GPU visible; leaving TRANSCRIBE_DEVICE at upstream default (cpu)"
++    fi
++fi
++
+ # ----------------------------------------------------------------
+ # SAFETY CHECK: PODMAN / ALREADY NON-ROOT
+ # ----------------------------------------------------------------
+diff --git a/launcher.py b/launcher.py
+index fb129b2..9ac133c 100644
+--- a/launcher.py
++++ b/launcher.py
+@@ -68,6 +68,57 @@ def load_env_variables(env_filename='subgen.env'):
+     except FileNotFoundError:
+         print(f"{env_filename} file not found. Consider running with --setup-bazarr or creating it manually.")
+ 
++# [PATCH 0044, 0046] This image never changes itself at run time. Upstream's launcher can download
++# subgen.py, language_code.py and launcher.py from GitHub and install requirements.txt from there.
++# Here the code is baked in with our changes and the packages are pinned, so every way in is
++# ignored and reported: UPDATE / --update, LAUNCHER_UPDATE / --launcher-update, BRANCH / --branch
++# (which renames the script to one this image does not have), and --install.
++SELF_UPDATE_DISABLED_BANNER = "=" * 78
++
++
++def self_update_requests(args):
++    """Return the ignored self-update inputs as text. Reads the environment when called, so it
++    also sees what load_env_variables() took from subgen.env."""
++    requests = []
++    if convert_to_bool(os.getenv('UPDATE')):
++        requests.append("UPDATE=%s" % os.getenv('UPDATE'))
++    if convert_to_bool(os.getenv('LAUNCHER_UPDATE')):
++        requests.append("LAUNCHER_UPDATE=%s" % os.getenv('LAUNCHER_UPDATE'))
++    env_branch = os.getenv('BRANCH', 'main')
++    if env_branch != 'main':
++        requests.append("BRANCH=%s" % env_branch)
++    if getattr(args, 'update', False):
++        requests.append("--update")
++    if getattr(args, 'launcher_update', False):
++        requests.append("--launcher-update")
++    if getattr(args, 'branch', 'main') != 'main':
++        requests.append("--branch %s" % args.branch)
++    if getattr(args, 'install', False):
++        requests.append("--install")
++    return requests
++
++
++def warn_self_update_disabled(args):
++    """Print a notice that names every ignored self-update input. Prints nothing when there is none."""
++    requests = self_update_requests(args)
++    if not requests:
++        return
++    print(SELF_UPDATE_DISABLED_BANNER)
++    print("subarr-subgen: IGNORING %s" % ", ".join(requests))
++    print("")
++    print("This image bakes a PATCHED subgen.py and a pinned dependency set.")
++    print("Self-update would overwrite the code with vanilla from McCloudS/subgen")
++    print("on every start, removing /queue, /batch and the capabilities subarr")
++    print("needs while the image tag still claimed a patch rev; --install would")
++    print("pip-install upstream requirements.txt over the pinned deps. Both are")
++    print("disabled in this image.")
++    print("")
++    print("Nothing is broken: the baked code and deps are what run. Remove the")
++    print("setting above to silence this notice. To take a newer upstream, pull a")
++    print("newer image tag. To run vanilla subgen, use the upstream image.")
++    print(SELF_UPDATE_DISABLED_BANNER)
++
++
+ def main():
+     if sys.version_info[0] < 3:
+         print(f"This script requires Python 3 or higher, you are running {sys.version}")
+@@ -89,21 +140,9 @@ def main():
+ 
+     args = parser.parse_args()
+ 
+-    branch_name = args.branch if args.branch != 'main' else os.getenv('BRANCH', 'main')
+-    script_name_suffix = f"-{branch_name}.py" if branch_name != "main" else ".py"
+-    subgen_script_to_run = f"subgen{script_name_suffix}"
+-    # Always language_code.py: subgen imports it as a module, so a "-dev" suffix would break the import.
+-    language_code_script_to_download = "language_code.py"
+-
++    # [PATCH 0044] The script is baked into this image, so its name is fixed.
++    subgen_script_to_run = "subgen.py"
+ 
+-    if args.launcher_update or convert_to_bool(os.getenv('LAUNCHER_UPDATE')):
+-        print(f"Updating launcher.py from GitHub branch {branch_name}...")
+-        download_from_github(f"https://raw.githubusercontent.com/McCloudS/subgen/{branch_name}/launcher.py", f'launcher{script_name_suffix}')
+-        excluded_args = ['--launcher-update', '-l']
+-        new_args = [arg for arg in sys.argv[1:] if arg not in excluded_args]
+-        print(f"Relaunching updated launcher: launcher{script_name_suffix}")
+-        os.execl(sys.executable, sys.executable, f"launcher{script_name_suffix}", *new_args)
+-        # The script will not continue past os.execl
+ 
+     # --- Environment Variable Handling ---
+     # 1. Load from .env file first. This sets a baseline.
+@@ -119,6 +158,9 @@ def main():
+         # Load if not setting up, assuming subgen.env might exist
+         load_env_variables()
+ 
++    # [PATCH 0044] After load_env_variables(): subgen.env can set UPDATE too.
++    warn_self_update_disabled(args)
++
+ 
+     # 2. Override with command-line arguments (highest priority for these specific flags)
+     if args.debug: # If -d or --debug was passed
+@@ -138,22 +180,15 @@ def main():
+     # --- End Environment Variable Handling ---
+ 
+ 
+-    # Install the requirements of the branch being run (dev no longer needs stable-ts, for example).
+-    requirements_url = f"https://raw.githubusercontent.com/McCloudS/subgen/{branch_name}/requirements.txt"
+-    requirements_file = "requirements.txt"
+-
+-    if args.install:
+-        download_from_github(requirements_url, requirements_file)
+-        install_packages_from_requirements(requirements_file)
+-
+-    if not os.path.exists(subgen_script_to_run) or args.update or convert_to_bool(os.getenv('UPDATE')):
+-        print(f"Downloading {subgen_script_to_run} from GitHub branch {branch_name}...")
+-        download_from_github(f"https://raw.githubusercontent.com/McCloudS/subgen/{branch_name}/subgen.py", subgen_script_to_run)
+-        print(f"Downloading {language_code_script_to_download} from GitHub branch {branch_name}...")
+-        download_from_github(f"https://raw.githubusercontent.com/McCloudS/subgen/{branch_name}/language_code.py", language_code_script_to_download)
+-
+-    else:
+-        print(f"{subgen_script_to_run} exists and UPDATE is set to False, skipping download.")
++    # [PATCH 0044, 0046] Upstream installs requirements.txt (--install) and downloads subgen.py and
++    # language_code.py (UPDATE, --update, or a missing file) from GitHub here. Neither happens in
++    # this image. A missing subgen.py means the image is broken.
++    if not os.path.exists(subgen_script_to_run):
++        print(f"FATAL: {subgen_script_to_run} is missing from this image.", file=sys.stderr)
++        print("subarr-subgen bakes a patched subgen.py and never downloads one at", file=sys.stderr)
++        print("runtime, so this image is corrupt. Pull it again.", file=sys.stderr)
++        sys.exit(1)
++    print(f"subarr-subgen: running the baked, patched {subgen_script_to_run} (self-update disabled).")
+ 
+     if not args.exit_early:
+         #print(f"DEBUG environment variable for subgen.py: {os.getenv('DEBUG')}")
+diff --git a/subgen.py b/subgen.py
+index 7b3cf8c..ab5c67c 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -5039,6 +5039,28 @@ def _transcribe_existing(transcribe_folders, forceLanguage: LanguageCode = Langu
+     return summary
+ 
+ 
++def startup_model_check():
++    """[PATCH 0002] Load the Whisper model once at startup, so a missing download or a model that
++    does not fit shows in the startup log and not in the first job. Never raises. Returns True
++    when the model loaded."""
++    if transcribe_backend == 'whispercpp':
++        return False
++    logging.info("--- [Startup] Eager model load check ---")
++    try:
++        start_model()
++    except Exception as e:
++        logging.error(f"Startup eager load failed: {e}")
++        return False
++    logging.info("--- [Startup] Model verified ---")
++    if clear_vram_on_complete:
++        logging.info("--- [Startup] Clearing VRAM ---")
++        try:
++            perform_model_cleanup()
++        except Exception as e:
++            logging.error(f"Startup model unload failed: {e}")
++    return True
++
++
+ if __name__ == "__main__":
+     import uvicorn
+     logging.info(f"Subgen v{subgen_version}")
+@@ -5059,4 +5081,5 @@ if __name__ == "__main__":
+     else:
+         logging.info(f"Backend: faster-whisper, Transcribe device: {transcribe_device}, Model: {whisper_model}")
+     os.environ["KMP_DUPLICATE_LIB_OK"]="TRUE"
++    startup_model_check()  # [PATCH 0002]
+     uvicorn.run("__main__:app", host="0.0.0.0", port=int(webhookport), reload=reload_script_on_change, use_colors=True)
+diff --git a/tests/subarr_port/test_startup_family.py b/tests/subarr_port/test_startup_family.py
+new file mode 100644
+index 0000000..033cc85
+--- /dev/null
++++ b/tests/subarr_port/test_startup_family.py
+@@ -0,0 +1,182 @@
++import os, sys
++ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++sys.path.insert(0, ROOT)
++import subgen
++
++import logging
++import shutil
++import stat
++import subprocess
++import types
++
++import pytest
++
++
++@pytest.fixture
++def guard(tmp_path):
++    """Runs `bash entrypoint.sh env` as the current (non-root) user, where the entrypoint goes
++    straight to `exec "$@"`, and returns (environment printed by env as a dict, stdout lines).
++    g.run(env=None, smi=None): env is added to a minimal environment; smi is None for "no
++    nvidia-smi on the PATH", or the exit code of a fake nvidia-smi that writes its arguments
++    to g.smi_args."""
++    if os.geteuid() == 0:
++        pytest.skip("the entrypoint only execs straight away for a non-root user")
++    g = types.SimpleNamespace(smi_args=tmp_path / "smi_args.txt")
++
++    def run(env=None, smi=None):
++        bindir = tmp_path / "bin"
++        bindir.mkdir(exist_ok=True)
++        path = "/usr/bin:/bin"
++        if smi is not None:
++            fake = bindir / "nvidia-smi"
++            fake.write_text(f'#!/bin/bash\necho "$@" > "{g.smi_args}"\nexit {smi}\n', newline="\n")
++            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
++            path = f"{bindir}:{path}"
++        full_env = {"PATH": path}
++        full_env.update(env or {})
++        done = subprocess.run([shutil.which("bash"), os.path.join(ROOT, "entrypoint.sh"), "env"],
++                              env=full_env, capture_output=True, text=True, timeout=30)
++        assert done.returncode == 0, done.stderr
++        lines = done.stdout.splitlines()
++        printed = dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("["))
++        return printed, lines
++
++    g.run = run
++    return g
++
++
++GPU_LINE = "[device-guard] GPU visible and TRANSCRIBE_DEVICE unset -> cuda (COMPUTE_TYPE={})"
++NO_GPU_LINE = "[device-guard] no GPU visible; leaving TRANSCRIBE_DEVICE at upstream default (cpu)"
++
++
++@pytest.fixture
++def boot(monkeypatch):
++    """startup_model_check with start_model and perform_model_cleanup recorded in b.calls.
++    Set b.load_error or b.cleanup_error to make one of them raise."""
++    b = types.SimpleNamespace(calls=[], load_error=None, cleanup_error=None)
++
++    def start_model():
++        b.calls.append("start_model")
++        if b.load_error is not None:
++            raise b.load_error
++
++    def perform_model_cleanup():
++        b.calls.append("perform_model_cleanup")
++        if b.cleanup_error is not None:
++            raise b.cleanup_error
++
++    monkeypatch.setattr(subgen, "transcribe_backend", "faster-whisper")
++    monkeypatch.setattr(subgen, "clear_vram_on_complete", True)
++    monkeypatch.setattr(subgen, "start_model", start_model)
++    monkeypatch.setattr(subgen, "perform_model_cleanup", perform_model_cleanup)
++    return b
++
++
++def _messages(caplog, level):
++    return [rec.getMessage() for rec in caplog.records if rec.levelno == level]
++
++
++def test_d1_a_gpu_and_nothing_set(guard):
++    printed, lines = guard.run(smi=0)
++    assert printed["TRANSCRIBE_DEVICE"] == "cuda"
++    assert printed["COMPUTE_TYPE"] == "float16"
++    assert GPU_LINE.format("float16") in lines
++    assert guard.smi_args.read_text().strip() == "-L"
++
++
++def test_d2_a_gpu_and_compute_type_set(guard):
++    printed, lines = guard.run(env={"COMPUTE_TYPE": "int8"}, smi=0)
++    assert printed["TRANSCRIBE_DEVICE"] == "cuda"
++    assert printed["COMPUTE_TYPE"] == "int8"
++    assert GPU_LINE.format("int8") in lines
++
++
++def test_d3_transcribe_device_set(guard):
++    printed, lines = guard.run(env={"TRANSCRIBE_DEVICE": "cpu"}, smi=0)
++    assert printed["TRANSCRIBE_DEVICE"] == "cpu"
++    assert "COMPUTE_TYPE" not in printed
++    assert not any(line.startswith("[device-guard]") for line in lines)
++    assert not guard.smi_args.exists()
++    printed, lines = guard.run(smi=0)
++    assert printed["TRANSCRIBE_DEVICE"] == "cuda"
++
++
++def test_d4_no_nvidia_smi(guard):
++    printed, lines = guard.run()
++    assert "TRANSCRIBE_DEVICE" not in printed
++    assert "COMPUTE_TYPE" not in printed
++    assert NO_GPU_LINE in lines
++
++
++def test_d5_nvidia_smi_fails(guard):
++    printed, lines = guard.run(smi=1)
++    assert "TRANSCRIBE_DEVICE" not in printed
++    assert "COMPUTE_TYPE" not in printed
++    assert NO_GPU_LINE in lines
++
++
++def test_d6_an_empty_transcribe_device_counts_as_not_set(guard):
++    printed, lines = guard.run(env={"TRANSCRIBE_DEVICE": ""}, smi=0)
++    assert printed["TRANSCRIBE_DEVICE"] == "cuda"
++    assert printed["COMPUTE_TYPE"] == "float16"
++
++
++def test_d7_an_empty_compute_type_counts_as_not_set(guard):
++    printed, lines = guard.run(env={"COMPUTE_TYPE": ""}, smi=0)
++    assert printed["COMPUTE_TYPE"] == "float16"
++
++
++def test_u1_a_good_load_with_clear_vram_on_complete_on(boot, caplog):
++    with caplog.at_level(logging.INFO):
++        assert subgen.startup_model_check() is True
++    assert boot.calls == ["start_model", "perform_model_cleanup"]
++    assert _messages(caplog, logging.INFO) == [
++        "--- [Startup] Eager model load check ---",
++        "--- [Startup] Model verified ---",
++        "--- [Startup] Clearing VRAM ---",
++    ]
++    assert _messages(caplog, logging.ERROR) == []
++
++
++def test_u2_a_good_load_with_it_off(boot, caplog, monkeypatch):
++    monkeypatch.setattr(subgen, "clear_vram_on_complete", False)
++    with caplog.at_level(logging.INFO):
++        assert subgen.startup_model_check() is True
++    assert boot.calls == ["start_model"]
++    assert _messages(caplog, logging.INFO) == [
++        "--- [Startup] Eager model load check ---",
++        "--- [Startup] Model verified ---",
++    ]
++
++
++def test_u3_a_failed_load(boot, caplog):
++    boot.load_error = RuntimeError("boom")
++    with caplog.at_level(logging.INFO):
++        assert subgen.startup_model_check() is False
++    assert boot.calls == ["start_model"]
++    assert _messages(caplog, logging.ERROR) == ["Startup eager load failed: boom"]
++    assert _messages(caplog, logging.INFO) == ["--- [Startup] Eager model load check ---"]
++
++
++def test_u4_whisper_cpp_is_skipped(boot, caplog, monkeypatch):
++    monkeypatch.setattr(subgen, "transcribe_backend", "whispercpp")
++    with caplog.at_level(logging.INFO):
++        assert subgen.startup_model_check() is False
++    assert boot.calls == []
++    assert _messages(caplog, logging.INFO) == []
++    assert _messages(caplog, logging.ERROR) == []
++
++
++def test_u5_a_failing_unload_does_not_stop_startup(boot, caplog):
++    boot.cleanup_error = RuntimeError("stuck")
++    with caplog.at_level(logging.INFO):
++        assert subgen.startup_model_check() is True
++    assert _messages(caplog, logging.ERROR) == ["Startup model unload failed: stuck"]
++
++
++def test_u6_the_main_block_runs_it_directly_before_the_server():
++    with open(subgen.__file__, encoding="utf-8") as f:
++        src = f.read()
++    main = src[src.index('if __name__ == "__main__":'):]
++    assert main.count("startup_model_check()") == 1
++    assert '    startup_model_check()  # [PATCH 0002]\n    uvicorn.run(' in main
+diff --git a/tests/test_launcher.py b/tests/test_launcher.py
+index 454c836..9b8dbeb 100644
+--- a/tests/test_launcher.py
++++ b/tests/test_launcher.py
+@@ -1,4 +1,4 @@
+-"""launcher.py installs the requirements of the branch it runs (dev used to get main's, with stable-ts)."""
++"""launcher.py in this image never downloads code or installs packages at run time."""
+ import os
+ import sys
+ 
+@@ -8,34 +8,186 @@ import pytest
+ 
+ import launcher
+ 
++BANNER = "=" * 78
++RUNNING = "subarr-subgen: running the baked, patched subgen.py (self-update disabled)."
++NOTICE_TAIL = [
++    "",
++    "This image bakes a PATCHED subgen.py and a pinned dependency set.",
++    "Self-update would overwrite the code with vanilla from McCloudS/subgen",
++    "on every start, removing /queue, /batch and the capabilities subarr",
++    "needs while the image tag still claimed a patch rev; --install would",
++    "pip-install upstream requirements.txt over the pinned deps. Both are",
++    "disabled in this image.",
++    "",
++    "Nothing is broken: the baked code and deps are what run. Remove the",
++    "setting above to silence this notice. To take a newer upstream, pull a",
++    "newer image tag. To run vanilla subgen, use the upstream image.",
++    BANNER,
++]
+ 
+-@pytest.mark.parametrize("args,env_branch,expected", [
+-    (["-i", "-b", "dev", "-x"], None, "/dev/requirements.txt"),
+-    (["-i", "-x"], "dev", "/dev/requirements.txt"),   # BRANCH env, as in the dev Docker images
+-    (["-i", "-x"], None, "/main/requirements.txt"),
+-])
+-def test_install_uses_branch_requirements(monkeypatch, args, env_branch, expected):
+-    urls = []
+-    monkeypatch.setattr(launcher, "download_from_github", lambda url, out: urls.append(url))
+-    monkeypatch.setattr(launcher, "install_packages_from_requirements", lambda f: None)
+-    monkeypatch.setattr(launcher, "load_env_variables", lambda *a, **k: None)
+-    monkeypatch.setattr(launcher.os, "chdir", lambda *a: None)
+-    if env_branch:
+-        monkeypatch.setenv("BRANCH", env_branch)
+-    else:
+-        monkeypatch.delenv("BRANCH", raising=False)
+-    monkeypatch.setattr(sys, "argv", ["launcher.py"] + args)
+-    launcher.main()
+-    assert any(u.endswith(expected) for u in urls), urls
+-
+-
+-def test_language_code_saved_as_importable_module(monkeypatch, tmp_path):
+-    saved = []
+-    monkeypatch.setattr(launcher, "download_from_github", lambda url, out: saved.append(out))
+-    monkeypatch.setattr(launcher, "load_env_variables", lambda *a, **k: None)
+-    monkeypatch.chdir(tmp_path)
+-    monkeypatch.setenv("BRANCH", "dev")
+-    monkeypatch.setattr(sys, "argv", ["launcher.py", "-u", "-x"])
+-    launcher.main()
+-    assert "subgen-dev.py" in saved
+-    assert "language_code.py" in saved
++
++@pytest.fixture
++def lr(monkeypatch, capsys):
++    """Runs launcher.main() with everything outside it recorded and nothing real done.
++    r.run(args, env=None, exists=True, env_file=None) returns the stdout lines.
++    env sets environment variables; env_file is what the stubbed load_env_variables puts into
++    the environment (as if read from subgen.env); exists is what os.path.exists answers for
++    "subgen.py". r.downloads, r.installs, r.execs and r.launched record the calls; r.err is the
++    stderr text of the last run."""
++    r = type("R", (), {})()
++    r.downloads, r.installs, r.execs, r.launched, r.err = [], [], [], [], ""
++
++    def run(args, env=None, exists=True, env_file=None):
++        for name in ("UPDATE", "LAUNCHER_UPDATE", "BRANCH"):
++            monkeypatch.delenv(name, raising=False)
++        monkeypatch.setenv("DEBUG", "False")
++        monkeypatch.setenv("APPEND", "False")
++        for name, value in (env or {}).items():
++            monkeypatch.setenv(name, value)
++
++        def load_env_variables(*a, **k):
++            for name, value in (env_file or {}).items():
++                monkeypatch.setenv(name, value)
++
++        real_exists = os.path.exists
++        monkeypatch.setattr(launcher, "load_env_variables", load_env_variables)
++        monkeypatch.setattr(launcher, "download_from_github", lambda url, out: r.downloads.append((url, out)))
++        monkeypatch.setattr(launcher, "install_packages_from_requirements", lambda f: r.installs.append(f))
++        monkeypatch.setattr(launcher.os, "chdir", lambda *a: None)
++        monkeypatch.setattr(launcher.os, "execl", lambda *a: r.execs.append(a))
++        monkeypatch.setattr(launcher.os.path, "exists",
++                            lambda p: exists if p == "subgen.py" else real_exists(p))
++        monkeypatch.setattr(launcher.subprocess, "run", lambda cmd, **kw: r.launched.append((cmd, kw)))
++        monkeypatch.setattr(sys, "argv", ["launcher.py"] + list(args))
++        capsys.readouterr()
++        try:
++            launcher.main()
++        finally:
++            out, r.err = capsys.readouterr()
++        return out.splitlines()
++
++    r.run = run
++    return r
++
++
++def _nothing_changed(r):
++    return r.downloads == [] and r.installs == [] and r.execs == []
++
++
++def _notice(out, text):
++    want = [BANNER, "subarr-subgen: IGNORING " + text] + NOTICE_TAIL
++    return any(out[i:i + len(want)] == want for i in range(len(out) - len(want) + 1))
++
++
++def test_l1_nothing_asked(lr):
++    out = lr.run(["-x"])
++    assert BANNER not in out
++    assert not any("IGNORING" in line for line in out)
++    assert RUNNING in out
++    assert "Not running subgen.py: -x or --exit-early set" in out
++    assert _nothing_changed(lr)
++    assert lr.launched == []
++
++
++def test_l2_update_in_the_environment(lr):
++    out = lr.run(["-x"], env={"UPDATE": "True"})
++    assert _notice(out, "UPDATE=True")
++    assert _nothing_changed(lr)
++    assert RUNNING in out
++
++
++def test_l3_update_flag(lr):
++    out = lr.run(["-u", "-x"])
++    assert _notice(out, "--update")
++    assert _nothing_changed(lr)
++
++
++def test_l4_launcher_update_in_the_environment(lr):
++    out = lr.run(["-x"], env={"LAUNCHER_UPDATE": "1"})
++    assert _notice(out, "LAUNCHER_UPDATE=1")
++    assert _nothing_changed(lr)
++
++
++def test_l5_launcher_update_flag(lr):
++    out = lr.run(["-l", "-x"])
++    assert _notice(out, "--launcher-update")
++    assert _nothing_changed(lr)
++
++
++def test_l6_branch_in_the_environment(lr):
++    out = lr.run([], env={"BRANCH": "dev"})
++    assert _notice(out, "BRANCH=dev")
++    assert _nothing_changed(lr)
++    assert lr.launched[0][0] == [sys.executable, "-u", "subgen.py"]
++
++
++def test_l7_branch_flag(lr):
++    out = lr.run(["-b", "dev"])
++    assert _notice(out, "--branch dev")
++    assert _nothing_changed(lr)
++    assert lr.launched[0][0] == [sys.executable, "-u", "subgen.py"]
++
++
++def test_l8_install_flag(lr):
++    out = lr.run(["-i", "-x"])
++    assert _notice(out, "--install")
++    assert _nothing_changed(lr)
++
++
++def test_l9_everything_at_once_in_order(lr):
++    out = lr.run(["-u", "-l", "-b", "x", "-i", "-x"],
++                 env={"UPDATE": "yes", "LAUNCHER_UPDATE": "on", "BRANCH": "dev"})
++    assert _notice(out, "UPDATE=yes, LAUNCHER_UPDATE=on, BRANCH=dev, --update, --launcher-update, --branch x, --install")
++    assert _nothing_changed(lr)
++    assert out.count(BANNER) == 2
++
++
++def test_l10_a_missing_subgen_py_stops_the_launcher(lr):
++    with pytest.raises(SystemExit) as e:
++        lr.run([], env={"UPDATE": "True"}, exists=False)
++    assert e.value.code == 1
++    assert lr.err.splitlines() == [
++        "FATAL: subgen.py is missing from this image.",
++        "subarr-subgen bakes a patched subgen.py and never downloads one at",
++        "runtime, so this image is corrupt. Pull it again.",
++    ]
++    assert _nothing_changed(lr)
++    assert lr.launched == []
++
++
++def test_l11_a_value_from_subgen_env_is_reported(lr):
++    out = lr.run(["-x"], env_file={"UPDATE": "true"})
++    assert _notice(out, "UPDATE=true")
++
++
++def test_l12_values_that_mean_no(lr):
++    out = lr.run(["-x"], env={"UPDATE": "False", "LAUNCHER_UPDATE": "0", "BRANCH": "main"})
++    assert BANNER not in out
++    assert not any("IGNORING" in line for line in out)
++    assert RUNNING in out
++    out = lr.run(["-b", "main", "-x"])
++    assert BANNER not in out
++    assert not any("IGNORING" in line for line in out)
++    assert RUNNING in out
++
++
++def test_l13_the_launch(lr):
++    out = lr.run([])
++    assert lr.launched == [([sys.executable, "-u", "subgen.py"], {"check": True})]
++    assert out[-2:] == [RUNNING, "Launching subgen.py"]
++
++
++def test_l14_no_call_sites_are_left():
++    with open(launcher.__file__, encoding="utf-8") as f:
++        src = f.read()
++    assert src.count("download_from_github(") == 1
++    assert src.count("install_packages_from_requirements(") == 1
++    assert "os.execl" not in src
++    assert "branch_name" not in src
++    assert callable(launcher.download_from_github)
++    assert callable(launcher.install_packages_from_requirements)
++
++
++def test_l15_the_notice_comes_before_the_launch_line_and_after_the_env_file_is_read(lr):
++    out = lr.run([], env_file={"LAUNCHER_UPDATE": "y"})
++    assert out.index("subarr-subgen: IGNORING LAUNCHER_UPDATE=y") < out.index(RUNNING) < out.index("Launching subgen.py")

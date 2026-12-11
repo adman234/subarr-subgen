@@ -29,8 +29,11 @@ HOLD_MIB = 2048
 CHUNK_MIB = 512
 RESERVED_MEM_CURRENT = 5  # cudaMemPoolAttrReservedMemCurrent
 
-libs = glob.glob(
-    "/usr/local/lib/python3*/dist-packages/nvidia/cuda_runtime/lib/libcudart.so*"
+# The image no longer ships torch, so there is no pip-installed CUDA runtime:
+# libcudart comes from the CUDA base image. The pip path is kept for older images.
+libs = sorted(
+    glob.glob("/usr/local/lib/python3*/dist-packages/nvidia/cuda_runtime/lib/libcudart.so*")
+    + glob.glob("/usr/local/cuda*/targets/*/lib/libcudart.so.*")
 )
 if not libs:
     print("SKIP: no libcudart in this image")

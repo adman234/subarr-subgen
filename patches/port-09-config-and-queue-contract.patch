@@ -1,0 +1,602 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Tue, 8 Dec 2026 02:45:54 +1100
+Subject: [PATCH 09/18] 0022: POST /config (runtime model switch, wait=false)
+ and the last /queue keys
+
+---
+ subgen.py                                | 133 +++++++-
+ tests/subarr_port/test_queue_contract.py |   7 +-
+ tests/subarr_port/test_runtime_config.py | 380 +++++++++++++++++++++++
+ 3 files changed, 516 insertions(+), 4 deletions(-)
+ create mode 100644 tests/subarr_port/test_runtime_config.py
+
+diff --git a/subgen.py b/subgen.py
+index 74dcb5f..783d9ac 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -416,9 +416,14 @@ model_cleanup_timer = None
+ model_cleanup_lock = Lock()
+ 
+ # Locks to ensure thread-safety during concurrent AI operations
+-model_load_lock = Lock()
++model_load_lock = threading.RLock()  # [PATCH 0027] reentrant: a /config switch holds it across start_model()
+ active_direct_tasks = 0
+ active_direct_tasks_lock = Lock()
++# [PATCH 0029] Progress of a /config switch started with wait=false, served as /queue config_switch.
++_CONFIG_SWITCH_IDLE = {"state": "idle", "model": None, "compute_type": None,
++                       "reason": None, "detail": None, "rolled_back": None}
++_config_switch_lock = Lock()
++_config_switch_state = dict(_CONFIG_SWITCH_IDLE)  # state: idle, switching, done or failed
+ 
+ 
+ @contextmanager
+@@ -1382,6 +1387,120 @@ def status():
+     import faster_whisper
+     return {"version": f"Subgen {subgen_version}, faster-whisper {faster_whisper.__version__} ({docker_status})"}
+ 
++# [PATCH 0022] POST /config -- change the Whisper model or compute type without a restart.
++# It always ends on a working model: when the new one does not load, the old values are put
++# back and the old model is loaded again. It refuses while jobs are queued or running.
++_ALLOWED_RUNTIME_MODELS = frozenset({
++    'tiny', 'tiny.en', 'base', 'base.en', 'small', 'small.en',
++    'medium', 'medium.en', 'large-v1', 'large-v2', 'large-v3',
++    'large-v3-turbo', 'distil-large-v3',
++})
++_ALLOWED_COMPUTE_TYPES = frozenset({'auto', 'int8', 'int8_float16', 'float16', 'float32'})
++
++
++def _config_switch_snapshot() -> dict:
++    with _config_switch_lock:
++        return dict(_config_switch_state)
++
++
++def _perform_config_switch(model_name, compute):
++    """[PATCH 0022] Unload, set the new values, load. Returns (status code, body)."""
++    global whisper_model, compute_type, model
++    previous_model, previous_compute = whisper_model, compute_type
++    with model_load_lock:  # [PATCH 0027] no other thread loads a model during the switch
++        try:
++            if model is not None:
++                try:
++                    model.model.unload_model()
++                except Exception as e:
++                    logging.error(f"runtime config: unloading the model failed: {e}")
++                model = None
++                if transcribe_device.lower() == 'cuda':
++                    try:
++                        import torch
++                        torch.cuda.empty_cache()
++                    except Exception as e:
++                        logging.error(f"runtime config: clearing the CUDA cache failed: {e}")
++                gc.collect()
++            if model_name is not None:
++                whisper_model = model_name
++            if compute is not None:
++                compute_type = compute
++            start_model()
++            logging.info(f"runtime config: switched to model={whisper_model} compute_type={compute_type}")
++            return 200, {"ok": True, "model": whisper_model, "compute_type": compute_type}
++        except Exception as e:
++            logging.error(f"runtime config: load failed ({e}); going back to {previous_model}/{previous_compute}")
++            whisper_model, compute_type = previous_model, previous_compute
++            model = None
++            rolled_back = True
++            try:
++                start_model()
++            except Exception as e2:
++                rolled_back = False
++                logging.error(f"runtime config: loading the previous model failed too: {e2}")
++            return 422, {
++                "ok": False,
++                "reason": "oom" if "out of memory" in str(e).lower() else "load_failed",
++                "detail": str(e)[:300],
++                "rolled_back": rolled_back,
++                "current_model": whisper_model,
++                "current_compute_type": compute_type,
++            }
++
++
++def _async_config_switch(model_name, compute):
++    """[PATCH 0029] Run the switch and record how it ended, for /queue config_switch."""
++    _status, body = _perform_config_switch(model_name, compute)
++    with _config_switch_lock:
++        _config_switch_state.update({
++            "state": "done" if body.get("ok") else "failed",
++            "model": body.get("model") or whisper_model,
++            "compute_type": body.get("compute_type") or compute_type,
++            "reason": body.get("reason"),
++            "detail": body.get("detail"),
++            "rolled_back": body.get("rolled_back"),
++        })
++
++
++def _start_config_switch(model_name, compute):
++    threading.Thread(target=_async_config_switch, args=(model_name, compute), daemon=True).start()
++
++
++@app.post("/config")
++def runtime_config(model_name: Union[str, None] = Query(default=None, alias="model"),
++                   compute: Union[str, None] = Query(default=None, alias="compute_type"),
++                   wait: bool = Query(default=True)):
++    current = {"current_model": whisper_model, "current_compute_type": compute_type}
++    if transcribe_backend == 'whispercpp':
++        return JSONResponse({"ok": False, "reason": "unsupported_backend", **current}, status_code=501)
++    if model_name is None and compute is None:
++        return JSONResponse({"ok": False, "reason": "nothing_to_change", **current}, status_code=400)
++    if model_name is not None and model_name not in _ALLOWED_RUNTIME_MODELS:
++        return JSONResponse({"ok": False, "reason": "unknown_model", **current}, status_code=400)
++    if compute is not None and compute not in _ALLOWED_COMPUTE_TYPES:
++        return JSONResponse({"ok": False, "reason": "unknown_compute_type", **current}, status_code=400)
++    with active_direct_tasks_lock:
++        busy = (not task_queue.is_idle()) or active_direct_tasks > 0
++    if busy:
++        return JSONResponse({"ok": False, "reason": "busy",
++                             "detail": "jobs queued or processing; retry when idle", **current}, status_code=409)
++    if not wait:
++        # [PATCH 0029] Answer 202 now and switch on a thread; the caller polls /queue config_switch.
++        with _config_switch_lock:
++            if _config_switch_state["state"] == "switching":
++                return JSONResponse({"ok": False, "reason": "switch_in_progress", **current}, status_code=409)
++            _config_switch_state.update({
++                "state": "switching", "model": model_name or whisper_model,
++                "compute_type": compute or compute_type,
++                "reason": None, "detail": None, "rolled_back": None,
++            })
++        _start_config_switch(model_name, compute)
++        return JSONResponse({"status": "switching", "model": model_name or whisper_model,
++                             "compute_type": compute or compute_type}, status_code=202)
++    status_code, body = _perform_config_switch(model_name, compute)
++    return JSONResponse(body, status_code=status_code)
++
+ # [PATCH 0007] GET /queue -- queue introspection and capability detection for subarr.
+ # Each later patch adds its own key to "capabilities" in the commit that adds the feature.
+ @app.get("/queue")
+@@ -1395,6 +1514,10 @@ def queue_status():
+         "processing_count": len(processing),
+         "idle": task_queue.is_idle(),
+         "version": subgen_version,
++        # [PATCH 0027] the model in use now; after a /config switch the environment is out of date
++        "model": whisper_model,
++        "compute_type": compute_type,
++        "config_switch": _config_switch_snapshot(),  # [PATCH 0029]
+         "subarr_subgen_patch_rev": subarr_subgen_patch_rev,
+         "subarr_subgen_release_tag": subarr_subgen_release_tag,
+         "capabilities": {
+@@ -1418,6 +1541,14 @@ def queue_status():
+             "per_request_task": True,
+             "request_ignore_forced": True,
+             "bypass_skip": True,
++            # [PATCH 0022] [PATCH 0029] POST /config, and its wait=false form
++            "runtime_config": transcribe_backend != 'whispercpp',
++            "async_config": transcribe_backend != 'whispercpp',
++            "concurrent_transcriptions": concurrent_transcriptions,  # [PATCH 0023]
++            # [PATCH 0062] The audio track choice in force. An entry that names no language stays
++            # in the list as null: a caller predicting the choice needs every position.
++            "preferred_audio_languages": [(lang.to_iso_639_1() or None) for lang in preferred_audio_languages],
++            "force_detected_language_to": force_detected_language_to.to_iso_639_1() or None,
+         },
+     }
+ 
+diff --git a/tests/subarr_port/test_queue_contract.py b/tests/subarr_port/test_queue_contract.py
+index 3937b55..caec04e 100644
+--- a/tests/subarr_port/test_queue_contract.py
++++ b/tests/subarr_port/test_queue_contract.py
+@@ -8,7 +8,6 @@ import subprocess
+ import time
+ 
+ import fastapi.testclient
+-import pytest
+ 
+ BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ FIXTURE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "queue_contract_r22.json")
+@@ -22,11 +21,14 @@ LANDED_TOP_LEVEL = [
+     "processing_count",
+     "idle",
+     "version",
++    "model",
++    "compute_type",
++    "config_switch",
+     "subarr_subgen_patch_rev",
+     "subarr_subgen_release_tag",
+     "capabilities",
+ ]
+-LANDED_CAPABILITIES = {"curated_language_prompts", "safe_decode_preset", "asr_arena", "asr_vanilla_base", "asr_detected_language", "robust_language_detection", "detect_language_track", "queue_cancel", "skip_audio_languages", "transcribe_or_translate", "subtitle_language_name", "ignore_forced_subtitles", "ignore_image_subtitles", "audio_language_override", "per_request_kwargs", "per_request_task", "request_ignore_forced", "bypass_skip"}
++LANDED_CAPABILITIES = {"curated_language_prompts", "safe_decode_preset", "asr_arena", "asr_vanilla_base", "asr_detected_language", "robust_language_detection", "detect_language_track", "queue_cancel", "skip_audio_languages", "transcribe_or_translate", "subtitle_language_name", "ignore_forced_subtitles", "ignore_image_subtitles", "audio_language_override", "per_request_kwargs", "per_request_task", "request_ignore_forced", "bypass_skip", "runtime_config", "async_config", "concurrent_transcriptions", "preferred_audio_languages", "force_detected_language_to"}
+ 
+ 
+ def _json_type(value):
+@@ -326,7 +328,6 @@ def test_t19_endpoint_with_processing_row(monkeypatch):
+     assert body["idle"] is False
+ 
+ 
+-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="port incomplete: families still to land")
+ def test_t18_completeness_gate():
+     assert LANDED_CAPABILITIES == set(FIXTURE["capabilities"])
+     assert set(LANDED_TOP_LEVEL) == set(FIXTURE["top_level"])
+diff --git a/tests/subarr_port/test_runtime_config.py b/tests/subarr_port/test_runtime_config.py
+new file mode 100644
+index 0000000..f2683e8
+--- /dev/null
++++ b/tests/subarr_port/test_runtime_config.py
+@@ -0,0 +1,380 @@
++import os, sys
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
++import subgen
++
++import json
++import logging
++import queue
++import threading
++import time
++import types
++
++import fastapi.testclient
++import pytest
++
++from language_code import LanguageCode
++
++EN = LanguageCode.ENGLISH
++FR = LanguageCode.FRENCH
++NONE = LanguageCode.NONE
++
++FIXTURE = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "queue_contract_r22.json"), encoding="utf-8"))
++IDLE = {"state": "idle", "model": None, "compute_type": None, "reason": None, "detail": None, "rolled_back": None}
++
++
++class _ParkedQueue(subgen.DeduplicatedQueue):
++    """The module's real worker threads get nothing from it."""
++    def get(self, block=True, timeout=None):
++        time.sleep(0.05)
++        raise queue.Empty
++
++
++class _FakeModel:
++    """Stands in for a loaded faster-whisper model: .model.unload_model() is recorded."""
++    def __init__(self, name, unload_error=None):
++        self.name = name
++        self.unloads = 0
++        self.unload_error = unload_error
++        self.model = types.SimpleNamespace(unload_model=self._unload)
++
++    def _unload(self):
++        self.unloads += 1
++        if self.unload_error is not None:
++            raise self.unload_error
++
++
++@pytest.fixture
++def cfg(monkeypatch):
++    c = types.SimpleNamespace(q=_ParkedQueue(), loads=[], fail={}, lock_owned=[], threads=[], state_at_start=[])
++
++    def start_model():
++        """Stub for subgen.start_model: records (model, compute type) and whether the load lock is
++        held, raises the error registered in c.fail for that model name, else loads a fake."""
++        c.loads.append((subgen.whisper_model, subgen.compute_type))
++        c.lock_owned.append(subgen.model_load_lock._is_owned())
++        if subgen.whisper_model in c.fail:
++            raise c.fail[subgen.whisper_model]
++        subgen.model = _FakeModel(subgen.whisper_model)
++
++    def start_config_switch(model_name, compute):
++        c.threads.append((model_name, compute))
++        c.state_at_start.append(subgen._config_switch_state["state"])
++
++    monkeypatch.setattr(subgen, "task_queue", c.q)
++    monkeypatch.setattr(subgen, "whisper_model", "medium")
++    monkeypatch.setattr(subgen, "compute_type", "auto")
++    monkeypatch.setattr(subgen, "transcribe_backend", "faster-whisper")
++    monkeypatch.setattr(subgen, "transcribe_device", "cpu")
++    monkeypatch.setattr(subgen, "active_direct_tasks", 0)
++    monkeypatch.setattr(subgen, "model", None)
++    monkeypatch.setattr(subgen, "start_model", start_model)
++    monkeypatch.setattr(subgen, "_start_config_switch", start_config_switch)
++    monkeypatch.setattr(subgen, "_config_switch_state", dict(IDLE))
++    c.client = fastapi.testclient.TestClient(subgen.app)
++    c.post = lambda **params: c.client.post("/config", params=params)
++    c.queue = lambda: c.client.get("/queue").json()
++    return c
++
++
++def _messages(caplog, level=logging.ERROR):
++    return [rec.getMessage() for rec in caplog.records if rec.levelno == level]
++
++
++CURRENT = {"current_model": "medium", "current_compute_type": "auto"}
++REAL_START = subgen._start_config_switch
++
++
++def test_c1_nothing_to_change(cfg):
++    r = cfg.post()
++    assert r.status_code == 400
++    assert r.json() == {"ok": False, "reason": "nothing_to_change", **CURRENT}
++    assert cfg.loads == []
++
++
++def test_c2_unknown_model(cfg):
++    r = cfg.post(model="huge")
++    assert r.status_code == 400
++    assert r.json() == {"ok": False, "reason": "unknown_model", **CURRENT}
++    assert cfg.loads == []
++
++
++def test_c3_unknown_compute_type(cfg):
++    r = cfg.post(compute_type="float8")
++    assert r.status_code == 400
++    assert r.json() == {"ok": False, "reason": "unknown_compute_type", **CURRENT}
++    assert cfg.loads == []
++    r = cfg.post(model="small", compute_type="float8")
++    assert r.status_code == 400
++    assert r.json()["reason"] == "unknown_compute_type"
++    r = cfg.post(model="huge", compute_type="float8")
++    assert r.status_code == 400
++    assert r.json()["reason"] == "unknown_model"
++    assert cfg.loads == []
++
++
++def test_c4_the_accepted_names(cfg):
++    assert subgen._ALLOWED_RUNTIME_MODELS == {"tiny", "tiny.en", "base", "base.en", "small", "small.en", "medium", "medium.en", "large-v1", "large-v2", "large-v3", "large-v3-turbo", "distil-large-v3"}
++    assert subgen._ALLOWED_COMPUTE_TYPES == {"auto", "int8", "int8_float16", "float16", "float32"}
++
++
++def test_c5_busy_a_job_is_queued(cfg):
++    cfg.q.put({"path": "/m/a.mkv", "transcribe_or_translate": "transcribe", "force_language": None})
++    r = cfg.post(model="small")
++    assert r.status_code == 409
++    assert r.json() == {"ok": False, "reason": "busy", "detail": "jobs queued or processing; retry when idle", **CURRENT}
++    assert cfg.loads == []
++    assert subgen.whisper_model == "medium"
++
++
++def test_c6_busy_a_direct_task_runs(cfg, monkeypatch):
++    monkeypatch.setattr(subgen, "active_direct_tasks", 1)
++    r = cfg.post(model="small")
++    assert r.status_code == 409
++    assert r.json()["reason"] == "busy"
++    assert cfg.loads == []
++
++
++def test_c7_switch_the_model(cfg, monkeypatch):
++    old = _FakeModel("medium")
++    monkeypatch.setattr(subgen, "model", old)
++    r = cfg.post(model="small")
++    assert r.status_code == 200
++    assert r.json() == {"ok": True, "model": "small", "compute_type": "auto"}
++    assert old.unloads == 1
++    assert cfg.loads == [("small", "auto")]
++    assert subgen.whisper_model == "small"
++    assert subgen.compute_type == "auto"
++    assert subgen.model.name == "small"
++
++
++def test_c8_switch_compute_type_only_and_both(cfg):
++    r = cfg.post(compute_type="int8")
++    assert r.status_code == 200
++    assert r.json() == {"ok": True, "model": "medium", "compute_type": "int8"}
++    assert cfg.loads == [("medium", "int8")]
++    r = cfg.post(model="base", compute_type="float16")
++    assert r.status_code == 200
++    assert r.json() == {"ok": True, "model": "base", "compute_type": "float16"}
++    assert cfg.loads[-1] == ("base", "float16")
++
++
++def test_c9_no_model_was_loaded(cfg):
++    assert subgen.model is None
++    r = cfg.post(model="small")
++    assert r.status_code == 200
++    assert subgen.model.name == "small"
++
++
++def test_c10_an_unload_error_does_not_stop_the_switch(cfg, monkeypatch, caplog):
++    monkeypatch.setattr(subgen, "model", _FakeModel("medium", unload_error=RuntimeError("boom")))
++    with caplog.at_level(logging.ERROR):
++        r = cfg.post(model="small")
++    assert r.status_code == 200
++    assert subgen.model.name == "small"
++    assert _messages(caplog) == ["runtime config: unloading the model failed: boom"]
++
++
++def test_c11_a_failed_load_goes_back(cfg, monkeypatch, caplog):
++    old = _FakeModel("medium")
++    monkeypatch.setattr(subgen, "model", old)
++    cfg.fail["small"] = RuntimeError("bad model")
++    with caplog.at_level(logging.ERROR):
++        r = cfg.post(model="small", compute_type="int8")
++    assert r.status_code == 422
++    assert r.json() == {"ok": False, "reason": "load_failed", "detail": "bad model", "rolled_back": True, "current_model": "medium", "current_compute_type": "auto"}
++    assert cfg.loads == [("small", "int8"), ("medium", "auto")]
++    assert subgen.whisper_model == "medium"
++    assert subgen.compute_type == "auto"
++    assert subgen.model.name == "medium"
++    assert subgen.model is not old
++    assert _messages(caplog) == ["runtime config: load failed (bad model); going back to medium/auto"]
++
++
++def test_c12_out_of_memory(cfg):
++    cfg.fail["large-v3"] = RuntimeError("CUDA Out Of Memory: tried to allocate")
++    assert cfg.post(model="large-v3").json()["reason"] == "oom"
++
++
++def test_c13_the_old_model_does_not_load_either(cfg, caplog):
++    cfg.fail["small"] = RuntimeError("bad model")
++    cfg.fail["medium"] = RuntimeError("still bad")
++    with caplog.at_level(logging.ERROR):
++        r = cfg.post(model="small")
++    assert r.status_code == 422
++    assert r.json()["rolled_back"] is False
++    assert r.json()["current_model"] == "medium"
++    assert subgen.whisper_model == "medium"
++    assert subgen.model is None
++    assert _messages(caplog)[-1] == "runtime config: loading the previous model failed too: still bad"
++
++
++def test_c14_the_detail_is_cut_at_300_characters(cfg):
++    cfg.fail["small"] = RuntimeError("x" * 500)
++    assert cfg.post(model="small").json()["detail"] == "x" * 300
++
++
++def test_c15_the_cuda_cache(cfg, monkeypatch):
++    calls = []
++    fake_torch = types.SimpleNamespace(cuda=types.SimpleNamespace(empty_cache=lambda: calls.append(1)))
++    monkeypatch.setitem(sys.modules, "torch", fake_torch)
++    monkeypatch.setattr(subgen, "model", _FakeModel("medium"))
++    cfg.post(model="small")
++    assert calls == []
++    monkeypatch.setattr(subgen, "transcribe_device", "CUDA")
++    cfg.post(model="base")
++    assert calls == [1]
++    monkeypatch.setattr(subgen, "model", None)
++    cfg.post(model="tiny")
++    assert calls == [1]
++
++
++def test_c16_the_load_lock_is_held_and_reentrant(cfg):
++    assert type(subgen.model_load_lock) is type(threading.RLock())
++    cfg.post(model="small")
++    assert cfg.lock_owned == [True]
++    cfg.fail["base"] = RuntimeError("bad")
++    cfg.post(model="base")
++    assert cfg.lock_owned == [True, True, True]
++    assert subgen.model_load_lock._is_owned() is False
++
++
++def test_c17_whispercpp_is_refused(cfg, monkeypatch):
++    monkeypatch.setattr(subgen, "transcribe_backend", "whispercpp")
++    for r in (cfg.post(model="small"), cfg.post()):
++        assert r.status_code == 501
++        assert r.json() == {"ok": False, "reason": "unsupported_backend", **CURRENT}
++    assert cfg.loads == []
++
++
++def test_a1_202_and_the_claim(cfg):
++    r = cfg.post(model="small", wait="false")
++    assert r.status_code == 202
++    assert r.json() == {"status": "switching", "model": "small", "compute_type": "auto"}
++    assert cfg.threads == [("small", None)]
++    assert cfg.state_at_start == ["switching"]
++    assert cfg.loads == []
++    assert cfg.queue()["config_switch"] == {"state": "switching", "model": "small", "compute_type": "auto", "reason": None, "detail": None, "rolled_back": None}
++    assert subgen.whisper_model == "medium"
++
++
++def test_a2_a_second_request_is_refused(cfg):
++    cfg.post(model="small", wait="false")
++    r = cfg.post(model="base", wait="false")
++    assert r.status_code == 409
++    assert r.json() == {"ok": False, "reason": "switch_in_progress", **CURRENT}
++    assert len(cfg.threads) == 1
++
++
++def test_a3_the_thread_body_success(cfg):
++    subgen._async_config_switch("small", None)
++    assert cfg.queue()["config_switch"] == {"state": "done", "model": "small", "compute_type": "auto", "reason": None, "detail": None, "rolled_back": None}
++    assert cfg.queue()["model"] == "small"
++
++
++def test_a4_the_thread_body_failure(cfg):
++    cfg.fail["small"] = RuntimeError("bad model")
++    subgen._async_config_switch("small", "int8")
++    assert cfg.queue()["config_switch"] == {"state": "failed", "model": "medium", "compute_type": "auto", "reason": "load_failed", "detail": "bad model", "rolled_back": True}
++
++
++def test_a5_a_finished_switch_can_be_followed_by_another(cfg):
++    cfg.post(model="small", wait="false")
++    subgen._async_config_switch("small", None)
++    r = cfg.post(compute_type="int8", wait="false")
++    assert r.status_code == 202
++    assert r.json() == {"status": "switching", "model": "small", "compute_type": "int8"}
++    assert cfg.threads == [("small", None), (None, "int8")]
++
++
++def test_a6_busy_comes_first(cfg, monkeypatch):
++    monkeypatch.setattr(subgen, "active_direct_tasks", 1)
++    r = cfg.post(model="small", wait="false")
++    assert r.status_code == 409
++    assert r.json()["reason"] == "busy"
++    assert cfg.threads == []
++    assert cfg.queue()["config_switch"] == IDLE
++
++
++def test_a7_a_real_thread(cfg, monkeypatch):
++    monkeypatch.setattr(subgen, "_start_config_switch", REAL_START)
++    r = cfg.post(model="small", wait="false")
++    assert r.status_code == 202
++    deadline = time.time() + 5
++    while time.time() < deadline:
++        if cfg.queue()["config_switch"]["state"] == "done":
++            break
++        time.sleep(0.02)
++    else:
++        pytest.fail("the config switch did not finish in 5 s")
++    assert subgen.whisper_model == "small"
++    assert cfg.loads == [("small", "auto")]
++
++
++def test_a8_wait_true_is_not_refused_during_a_switch(cfg):
++    cfg.post(model="small", wait="false")
++    r = cfg.post(model="base")
++    assert r.status_code == 200
++    assert r.json()["model"] == "base"
++
++
++def test_g1_the_top_level_keys_and_their_order(cfg):
++    assert list(cfg.queue()) == list(FIXTURE["top_level"])
++    assert cfg.queue()["model"] == "medium"
++    assert cfg.queue()["compute_type"] == "auto"
++    cfg.post(model="small", compute_type="int8")
++    assert cfg.queue()["model"] == "small"
++    assert cfg.queue()["compute_type"] == "int8"
++
++
++def test_g2_the_idle_switch_state(cfg):
++    assert cfg.queue()["config_switch"] == IDLE
++    assert list(cfg.queue()["config_switch"]) == list(FIXTURE["config_switch"])
++    assert subgen._CONFIG_SWITCH_IDLE == IDLE
++
++
++def test_g3_the_config_capabilities(cfg, monkeypatch):
++    monkeypatch.setattr(subgen, "concurrent_transcriptions", 3)
++    caps = cfg.queue()["capabilities"]
++    assert caps["runtime_config"] is True
++    assert caps["async_config"] is True
++    assert caps["concurrent_transcriptions"] == 3
++    monkeypatch.setattr(subgen, "transcribe_backend", "whispercpp")
++    caps = cfg.queue()["capabilities"]
++    assert caps["runtime_config"] is False
++    assert caps["async_config"] is False
++
++
++def test_g4_the_track_choice(cfg, monkeypatch):
++    monkeypatch.setattr(subgen, "preferred_audio_languages", [EN, NONE, FR])
++    monkeypatch.setattr(subgen, "force_detected_language_to", NONE)
++    caps = cfg.queue()["capabilities"]
++    assert caps["preferred_audio_languages"] == ["en", None, "fr"]
++    assert caps["force_detected_language_to"] is None
++    monkeypatch.setattr(subgen, "force_detected_language_to", EN)
++    assert cfg.queue()["capabilities"]["force_detected_language_to"] == "en"
++
++
++def test_g5_every_contract_key_is_served(cfg):
++    assert set(cfg.queue()["capabilities"]) == set(FIXTURE["capabilities"])
++
++
++def test_c18_a_half_loaded_model_is_dropped_before_going_back(cfg, monkeypatch):
++    def start_model():
++        cfg.loads.append((subgen.whisper_model, subgen.compute_type))
++        if subgen.model is None:  # as the real start_model: it loads only when nothing is loaded
++            subgen.model = _FakeModel(subgen.whisper_model)
++        raise RuntimeError("bad after assign")
++
++    monkeypatch.setattr(subgen, "start_model", start_model)
++    r = cfg.post(model="small")
++    assert r.status_code == 422
++    assert r.json()["rolled_back"] is False
++    assert cfg.loads == [("small", "auto"), ("medium", "auto")]
++    assert subgen.model.name == "medium"
++
++
++def test_a9_the_claim_names_the_current_model_for_a_compute_only_switch(cfg):
++    r = cfg.post(compute_type="int8", wait="false")
++    assert r.status_code == 202
++    assert cfg.queue()["config_switch"] == {"state": "switching", "model": "medium", "compute_type": "int8",
++                                            "reason": None, "detail": None, "rolled_back": None}

@@ -41,10 +41,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   promote:
     name: promote to :stable
@@ -56,7 +52,6 @@ jobs:
       IMAGE: ghcr.io/${{ github.repository }}
       VERSION: ${{ inputs.version }}
       ALLOW_STALE: ${{ inputs.allow_stale }}
-    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -109,7 +104,7 @@ jobs:
           REF="${IMAGE}:${VERSION}"
           docker pull -q "$REF"
           docker run --rm --entrypoint sh "$REF" -c \
-            'apt-get -o Acquire::Retries=5 update -qq >/dev/null 2>&1 && apt list --upgradable 2>/dev/null' \
+            'apt-get update -qq >/dev/null 2>&1 && apt list --upgradable 2>/dev/null' \
             | grep -v '^Listing' | sort > all.txt || true
           grep -- '-security' all.txt > sec.txt || true
           COUNT="$(wc -l < sec.txt)"

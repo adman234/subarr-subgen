@@ -1,0 +1,122 @@
+# Staleness check for the fork's PUBLISHED image. Fork-only workflow.
+#
+# The fork's copy of upstream's image-staleness.yml, which checks coaxk's
+# image. Kept in its own file so upstream's workflows stay byte for byte
+# upstream's and GitHub's "Sync fork" never conflicts on them. Disable
+# upstream's image-staleness workflow in this repo's Actions tab.
+#
+# fork-image.yml rebuilds :latest every Sunday with a fresh apt upgrade
+# (APT_REFRESH), so this only reports something when those rebuilds stop
+# landing: pull the published image, ask apt what is upgradable, and keep one
+# sticky issue open while packages from a -security pocket are pending.
+
+name: fork-image-staleness
+
+on:
+  schedule:
+    # Thursdays 08:00 UTC, four days after fork-image.yml's Sunday rebuild.
+    - cron: "0 8 * * 4"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: published fork image OS package staleness
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      issues: write # open/update the sticky report
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      OWNER: ${{ github.repository_owner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: inspect the published image
+        id: inspect
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')/subarr-subgen:latest"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          docker pull -q "$IMAGE"
+
+          BUILT="$(docker inspect "$IMAGE" --format '{{.Created}}')"
+          BUILT_EPOCH="$(date -u -d "$BUILT" +%s)"
+          AGE_DAYS=$(( ( $(date -u +%s) - BUILT_EPOCH ) / 86400 ))
+          echo "built=$BUILT" >> "$GITHUB_OUTPUT"
+          echo "age_days=$AGE_DAYS" >> "$GITHUB_OUTPUT"
+
+          # `apt list --upgradable` needs fresh lists; the image strips them.
+          # --entrypoint sh so this does not boot subgen.
+          docker run --rm --entrypoint sh "$IMAGE" -c \
+            'apt-get -o Acquire::Retries=5 update -qq >/dev/null 2>&1 && apt list --upgradable 2>/dev/null' \
+            | grep -v '^Listing' | sort > all.txt || true
+
+          grep -- '-security' all.txt > sec.txt || true
+          echo "total=$(wc -l < all.txt)" >> "$GITHUB_OUTPUT"
+          echo "security=$(wc -l < sec.txt)" >> "$GITHUB_OUTPUT"
+
+          echo "image is $AGE_DAYS days old; $(wc -l < all.txt) upgradable, $(wc -l < sec.txt) from -security"
+
+      - name: report if behind
+        if: steps.inspect.outputs.security != '0'
+        # Env indirection rather than inline ${{ }} in the script (zizmor:
+        # template injection).
+        env:
+          BUILT: ${{ steps.inspect.outputs.built }}
+          AGE_DAYS: ${{ steps.inspect.outputs.age_days }}
+          TOTAL: ${{ steps.inspect.outputs.total }}
+          SECURITY: ${{ steps.inspect.outputs.security }}
+        run: |
+          set -euo pipefail
+          {
+            echo "The fork's published image is behind on OS security updates."
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Image | \`${IMAGE}\` |"
+            echo "| Built | ${BUILT} |"
+            echo "| Age | ${AGE_DAYS} days |"
+            echo "| Upgradable packages | ${TOTAL} |"
+            echo "| From a -security pocket | **${SECURITY}** |"
+            echo
+            echo "fork-image.yml rebuilds this image every Sunday with a fresh"
+            echo "\`apt-get upgrade\`, so an old image means those rebuilds are failing"
+            echo "or not pushing. Check the fork-image runs, then run fork-image on main"
+            echo "(workflow_dispatch) to republish."
+            echo
+            echo "<details><summary>Security-pocket packages</summary>"
+            echo
+            echo '```'
+            cat sec.txt
+            echo '```'
+            echo
+            echo "</details>"
+            echo
+            echo "Close this issue once a new image is published; the next occurrence opens a fresh one."
+            echo
+            echo "Run: ${RUN_URL}"
+          } > body.md
+
+          # upstream's sticky-issue.sh needs the labels to exist.
+          for label in image-staleness low-priority; do
+            gh label create "$label" --repo "${GITHUB_REPOSITORY}" 2>/dev/null || true
+          done
+
+          bash scripts/sticky-issue.sh \
+            "${GITHUB_REPOSITORY}" \
+            "image-staleness" \
+            "Published fork image is behind on OS security updates" \
+            "body.md" \
+            "image-staleness,low-priority" \
+            "still behind as of $(date -u +%Y-%m-%d): ${SECURITY} security-pocket package(s), image ${AGE_DAYS} days old"
