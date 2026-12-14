@@ -145,8 +145,8 @@ TEXT_CHECKS = [
     # The port carries one patch_rev line.
     # Update this needle with it.
     (
-        "subarr_subgen_patch_rev = 'v5.0'",
-        "patch 0007 (patch_rev v5.0)",
+        "subarr_subgen_patch_rev = 'v5.1'",
+        "patch 0072 (patch_rev v5.1)",
     ),
     # --- patch 0054 (#69: direct-task claim) ------------------------------
     # perform_model_cleanup() reads "is the system idle" and then unloads
@@ -269,10 +269,16 @@ TEXT_CHECKS = [
         "    with model_cleanup_lock:\n        pass\n",
         "patch 0071 (start_model waits for a cleanup that is unloading)",
     ),
+    ("def _runtime_models() -> tuple:", "patch 0072 (#691 runtime model names)"),
+    (
+        "\"runtime_models\": list(_runtime_models()) if transcribe_backend != 'whispercpp' else [],",
+        "patch 0072 (#691 /queue runtime_models)",
+    ),
 ]
 
 ABSENT_CHECKS = [
     ("stable_whisper", "stable-ts is gone (no stable_whisper anywhere)"),
+    ("_ALLOWED_RUNTIME_MODELS", "patch 0072 replaced the fixed model allowlist"),
 ]
 
 

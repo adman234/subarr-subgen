@@ -24,3 +24,4 @@ port-15-model-load-from-the-start.patch
 port-16-no-torch-cleanup.patch
 port-17-no-torch-cleanup-test-queue-stub.patch
 port-18-start-model-waits-for-cleanup.patch
+port-20-runtime-models.patch

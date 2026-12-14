@@ -1,0 +1,344 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: subarr-subgen <subarr@localhost>
+Date: Sun, 13 Dec 2026 00:16:53 +1100
+Subject: [PATCH 20/20] 0072: POST /config accepts the model names
+ faster-whisper knows; /queue lists them
+
+Moves the patch rev to v5.1.
+---
+ subgen.py                                     |  28 ++-
+ .../fixtures/queue_contract_r22.json          |   5 +-
+ tests/subarr_port/test_queue_contract.py      |   4 +-
+ tests/subarr_port/test_runtime_config.py      |   2 +-
+ tests/subarr_port/test_runtime_models.py      | 200 ++++++++++++++++++
+ 5 files changed, 230 insertions(+), 9 deletions(-)
+ create mode 100644 tests/subarr_port/test_runtime_models.py
+
+diff --git a/subgen.py b/subgen.py
+index 83c2d98..901fc0f 100644
+--- a/subgen.py
++++ b/subgen.py
+@@ -1,7 +1,7 @@
+ subgen_version = '2026.12.4'
+ # [PATCH 0007] subarr-subgen patch-stack revision, surfaced on GET /queue so subarr
+ # can tell this build from vanilla McCloudS/subgen and from older patch stacks.
+-subarr_subgen_patch_rev = 'v5.0'
++subarr_subgen_patch_rev = 'v5.1'
+ 
+ """
+ ENVIRONMENT VARIABLES DOCUMENTATION
+@@ -1395,11 +1395,29 @@ def status():
+ # [PATCH 0022] POST /config -- change the Whisper model or compute type without a restart.
+ # It always ends on a working model: when the new one does not load, the old values are put
+ # back and the old model is loaded again. It refuses while jobs are queued or running.
+-_ALLOWED_RUNTIME_MODELS = frozenset({
++# [PATCH 0072] Used only when the installed faster-whisper cannot list its model names.
++_FALLBACK_RUNTIME_MODELS = (
+     'tiny', 'tiny.en', 'base', 'base.en', 'small', 'small.en',
+     'medium', 'medium.en', 'large-v1', 'large-v2', 'large-v3',
+     'large-v3-turbo', 'distil-large-v3',
+-})
++)
++
++
++def _runtime_models() -> tuple:
++    """[PATCH 0072] The model names POST /config accepts, in faster-whisper's order: what
++    faster_whisper.available_models() returns, or the fallback list when it cannot answer."""
++    try:
++        import faster_whisper
++        names = faster_whisper.available_models()
++    except Exception:
++        return _FALLBACK_RUNTIME_MODELS
++    if not isinstance(names, (list, tuple)) or not names:
++        return _FALLBACK_RUNTIME_MODELS
++    if not all(isinstance(name, str) and name and '/' not in name for name in names):
++        return _FALLBACK_RUNTIME_MODELS
++    return tuple(dict.fromkeys(names))
++
++
+ _ALLOWED_COMPUTE_TYPES = frozenset({'auto', 'int8', 'int8_float16', 'float16', 'float32'})
+ 
+ 
+@@ -1505,7 +1523,7 @@ def runtime_config(model_name: Union[str, None] = Query(default=None, alias="mod
+         return JSONResponse({"ok": False, "reason": "unsupported_backend", **current}, status_code=501)
+     if model_name is None and compute is None:
+         return JSONResponse({"ok": False, "reason": "nothing_to_change", **current}, status_code=400)
+-    if model_name is not None and model_name not in _ALLOWED_RUNTIME_MODELS:
++    if model_name is not None and model_name not in _runtime_models():
+         return JSONResponse({"ok": False, "reason": "unknown_model", **current}, status_code=400)
+     if compute is not None and compute not in _ALLOWED_COMPUTE_TYPES:
+         return JSONResponse({"ok": False, "reason": "unknown_compute_type", **current}, status_code=400)
+@@ -1577,6 +1595,8 @@ def queue_status():
+             # in the list as null: a caller predicting the choice needs every position.
+             "preferred_audio_languages": [(lang.to_iso_639_1() or None) for lang in preferred_audio_languages],
+             "force_detected_language_to": force_detected_language_to.to_iso_639_1() or None,
++            # [PATCH 0072] The names POST /config accepts; empty where /config is unsupported.
++            "runtime_models": list(_runtime_models()) if transcribe_backend != 'whispercpp' else [],
+         },
+     }
+ 
+diff --git a/tests/subarr_port/fixtures/queue_contract_r22.json b/tests/subarr_port/fixtures/queue_contract_r22.json
+index b2fe2dc..b513f2b 100644
+--- a/tests/subarr_port/fixtures/queue_contract_r22.json
++++ b/tests/subarr_port/fixtures/queue_contract_r22.json
+@@ -1,5 +1,5 @@
+ {
+-  "source": "GET /queue on the running subgen-next container (image v2026.08.1-r22, patch rev v4.42), captured 2026-12-07. JSON types only, no values. Keys and their order are the live response. The unions (str|null, bool|null) are from the patched pin source, where the live value was null at capture time. model_load is not in r22: the 2026.12.4 port added it.",
++  "source": "GET /queue on the running subgen-next container (image v2026.08.1-r22, patch rev v4.42), captured 2026-12-07. JSON types only, no values. Keys and their order are the live response. The unions (str|null, bool|null) are from the patched pin source, where the live value was null at capture time. model_load is not in r22: the 2026.12.4 port added it. capabilities.runtime_models is not in r22: patch 0072 added it.",
+   "top_level": {
+     "queued": "list",
+     "processing": "list",
+@@ -38,7 +38,8 @@
+     "bypass_skip": "bool",
+     "runtime_config": "bool",
+     "concurrent_transcriptions": "int",
+-    "request_ignore_forced": "bool"
++    "request_ignore_forced": "bool",
++    "runtime_models": "list"
+   },
+   "config_switch": {
+     "state": "str",
+diff --git a/tests/subarr_port/test_queue_contract.py b/tests/subarr_port/test_queue_contract.py
+index e0ddb9a..3131487 100644
+--- a/tests/subarr_port/test_queue_contract.py
++++ b/tests/subarr_port/test_queue_contract.py
+@@ -29,7 +29,7 @@ LANDED_TOP_LEVEL = [
+     "subarr_subgen_release_tag",
+     "capabilities",
+ ]
+-LANDED_CAPABILITIES = {"curated_language_prompts", "safe_decode_preset", "asr_arena", "asr_vanilla_base", "asr_detected_language", "robust_language_detection", "detect_language_track", "queue_cancel", "skip_audio_languages", "transcribe_or_translate", "subtitle_language_name", "ignore_forced_subtitles", "ignore_image_subtitles", "audio_language_override", "per_request_kwargs", "per_request_task", "request_ignore_forced", "bypass_skip", "runtime_config", "async_config", "concurrent_transcriptions", "preferred_audio_languages", "force_detected_language_to"}
++LANDED_CAPABILITIES = {"curated_language_prompts", "safe_decode_preset", "asr_arena", "asr_vanilla_base", "asr_detected_language", "robust_language_detection", "detect_language_track", "queue_cancel", "skip_audio_languages", "transcribe_or_translate", "subtitle_language_name", "ignore_forced_subtitles", "ignore_image_subtitles", "audio_language_override", "per_request_kwargs", "per_request_task", "request_ignore_forced", "bypass_skip", "runtime_config", "async_config", "concurrent_transcriptions", "preferred_audio_languages", "force_detected_language_to", "runtime_models"}
+ 
+ 
+ def _json_type(value):
+@@ -88,7 +88,7 @@ def _run_child(extra_env, remove=()):
+ 
+ 
+ def test_t01_header():
+-    assert subgen.subarr_subgen_patch_rev == 'v5.0'
++    assert subgen.subarr_subgen_patch_rev == 'v5.1'
+     with open(os.path.join(BASE_DIR, "subgen.py"), encoding="utf-8") as f:
+         first_line = f.readline()
+     assert first_line.startswith("subgen_version = ")
+diff --git a/tests/subarr_port/test_runtime_config.py b/tests/subarr_port/test_runtime_config.py
+index ec17cf0..5bb9439 100644
+--- a/tests/subarr_port/test_runtime_config.py
++++ b/tests/subarr_port/test_runtime_config.py
+@@ -115,7 +115,7 @@ def test_c3_unknown_compute_type(cfg):
+ 
+ 
+ def test_c4_the_accepted_names(cfg):
+-    assert subgen._ALLOWED_RUNTIME_MODELS == {"tiny", "tiny.en", "base", "base.en", "small", "small.en", "medium", "medium.en", "large-v1", "large-v2", "large-v3", "large-v3-turbo", "distil-large-v3"}
++    assert subgen._FALLBACK_RUNTIME_MODELS == ("tiny", "tiny.en", "base", "base.en", "small", "small.en", "medium", "medium.en", "large-v1", "large-v2", "large-v3", "large-v3-turbo", "distil-large-v3")
+     assert subgen._ALLOWED_COMPUTE_TYPES == {"auto", "int8", "int8_float16", "float16", "float32"}
+ 
+ 
+diff --git a/tests/subarr_port/test_runtime_models.py b/tests/subarr_port/test_runtime_models.py
+new file mode 100644
+index 0000000..426f2cb
+--- /dev/null
++++ b/tests/subarr_port/test_runtime_models.py
+@@ -0,0 +1,200 @@
++"""Edge cases for the runtime model list (patch 0072):
++
++1. available_models returning the 19 names faster-whisper 1.2.1 knows gives that exact tuple,
++   in that order.
++2. Duplicates are dropped at their first position: ['tiny', 'tiny', 'base'] is ('tiny', 'base').
++3. available_models raising RuntimeError gives _FALLBACK_RUNTIME_MODELS.
++4. The conftest's MagicMock default, not patched here, gives _FALLBACK_RUNTIME_MODELS.
++5. An empty list, None, a bare string, a dict, and lists holding a non-string, an empty string
++   or a repository id each give _FALLBACK_RUNTIME_MODELS.
++6. POST /config?model=distil-large-v3.5 is accepted and the model load is asked for that name.
++7. POST /config?model=turbo is accepted the same way.
++8. POST /config?model=huge answers 400 unknown_model and nothing is loaded.
++9. POST /config?model=Systran/faster-whisper-large-v3 answers 400 unknown_model and nothing is
++   loaded.
++10. With available_models raising, large-v3 is accepted and turbo is unknown: the fallback list
++    applies.
++11. GET /queue lists the 19 names in order as a JSON list.
++12. GET /queue with available_models raising lists the fallback.
++13. With transcribe_backend 'whispercpp', GET /queue lists no models and runtime_config is False.
++14. With transcribe_backend 'whispercpp', POST /config?model=turbo is refused with 501
++    unsupported_backend, and neither it nor GET /queue reads the model list at all.
++"""
++
++import os, sys
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
++import subgen
++
++import queue
++import time
++import types
++
++import fastapi.testclient
++import pytest
++
++object.__setattr__(sys.modules["faster_whisper"], "available_models", sys.modules["faster_whisper"].available_models)
++
++NAMES = ['tiny.en', 'tiny', 'base.en', 'base', 'small.en', 'small', 'medium.en', 'medium',
++         'large-v1', 'large-v2', 'large-v3', 'large', 'distil-large-v2', 'distil-medium.en',
++         'distil-small.en', 'distil-large-v3', 'distil-large-v3.5', 'large-v3-turbo', 'turbo']
++
++
++class _ParkedQueue(subgen.DeduplicatedQueue):
++    """The module's real worker threads get nothing from it."""
++    def get(self, block=True, timeout=None):
++        time.sleep(0.05)
++        raise queue.Empty
++
++
++class _FakeModel:
++    """Stands in for a loaded faster-whisper model."""
++    def __init__(self, name):
++        self.name = name
++        self.model = types.SimpleNamespace(unload_model=lambda: None)
++
++
++@pytest.fixture
++def cfg(monkeypatch):
++    c = types.SimpleNamespace(q=_ParkedQueue(), loads=[])
++
++    def start_model():
++        c.loads.append((subgen.whisper_model, subgen.compute_type))
++        subgen.model = _FakeModel(subgen.whisper_model)
++
++    monkeypatch.setattr(subgen, "task_queue", c.q)
++    monkeypatch.setattr(subgen, "whisper_model", "medium")
++    monkeypatch.setattr(subgen, "compute_type", "auto")
++    monkeypatch.setattr(subgen, "transcribe_backend", "faster-whisper")
++    monkeypatch.setattr(subgen, "transcribe_device", "cpu")
++    monkeypatch.setattr(subgen, "active_direct_tasks", 0)
++    monkeypatch.setattr(subgen, "model", None)
++    monkeypatch.setattr(subgen, "start_model", start_model)
++    monkeypatch.setattr(subgen, "clear_vram_on_complete", True)
++    monkeypatch.setattr(subgen, "schedule_model_cleanup", lambda: None)
++    c.client = fastapi.testclient.TestClient(subgen.app)
++    c.post = lambda **params: c.client.post("/config", params=params)
++    c.queue = lambda: c.client.get("/queue").json()
++    return c
++
++
++def _available_models(monkeypatch, value):
++    monkeypatch.setattr(sys.modules["faster_whisper"], "available_models", lambda: value)
++
++
++def test_01_the_nineteen_names_in_order(monkeypatch):
++    _available_models(monkeypatch, list(NAMES))
++    assert subgen._runtime_models() == tuple(NAMES)
++
++
++def test_02_duplicates_are_dropped(monkeypatch):
++    _available_models(monkeypatch, ['tiny', 'tiny', 'base'])
++    assert subgen._runtime_models() == ('tiny', 'base')
++
++
++def test_03_the_list_cannot_be_read(monkeypatch):
++    def broken():
++        raise RuntimeError("no list")
++
++    monkeypatch.setattr(sys.modules["faster_whisper"], "available_models", broken)
++    assert subgen._runtime_models() == subgen._FALLBACK_RUNTIME_MODELS
++
++
++def test_04_the_mock_default_is_not_a_list():
++    assert subgen._runtime_models() == subgen._FALLBACK_RUNTIME_MODELS
++
++
++@pytest.mark.parametrize("value", [[], None, 'tiny', {'tiny': 1}, ['tiny', 5], ['tiny', ''],
++                                   ['tiny', 'Systran/faster-whisper-large-v3']])
++def test_05_unusable_answers_fall_back(monkeypatch, value):
++    _available_models(monkeypatch, value)
++    assert subgen._runtime_models() == subgen._FALLBACK_RUNTIME_MODELS
++
++
++def test_06_distil_large_v35_is_accepted(cfg, monkeypatch):
++    _available_models(monkeypatch, list(NAMES))
++    r = cfg.post(model="distil-large-v3.5")
++    assert r.status_code != 400
++    assert r.json().get("reason") != "unknown_model"
++    assert r.status_code == 200
++    assert cfg.loads == [("distil-large-v3.5", "auto")]
++
++
++def test_07_turbo_is_accepted(cfg, monkeypatch):
++    _available_models(monkeypatch, list(NAMES))
++    r = cfg.post(model="turbo")
++    assert r.status_code != 400
++    assert r.json().get("reason") != "unknown_model"
++    assert r.status_code == 200
++    assert cfg.loads == [("turbo", "auto")]
++
++
++def test_08_huge_is_unknown(cfg, monkeypatch):
++    _available_models(monkeypatch, list(NAMES))
++    assert subgen._runtime_models() == tuple(NAMES)
++    r = cfg.post(model="huge")
++    assert r.status_code == 400
++    assert r.json()["reason"] == "unknown_model"
++    assert cfg.loads == []
++
++
++def test_09_a_repository_id_is_unknown(cfg, monkeypatch):
++    _available_models(monkeypatch, list(NAMES))
++    assert subgen._runtime_models() == tuple(NAMES)
++    r = cfg.post(model="Systran/faster-whisper-large-v3")
++    assert r.status_code == 400
++    assert r.json()["reason"] == "unknown_model"
++    assert cfg.loads == []
++
++
++def test_10_the_fallback_applies_when_the_list_cannot_be_read(cfg, monkeypatch):
++    def broken():
++        raise RuntimeError("no list")
++
++    monkeypatch.setattr(sys.modules["faster_whisper"], "available_models", broken)
++    assert subgen._runtime_models() == subgen._FALLBACK_RUNTIME_MODELS
++    r = cfg.post(model="large-v3")
++    assert r.status_code == 200
++    assert cfg.loads == [("large-v3", "auto")]
++    r = cfg.post(model="turbo")
++    assert r.status_code == 400
++    assert r.json()["reason"] == "unknown_model"
++    assert cfg.loads == [("large-v3", "auto")]
++
++
++def test_11_queue_lists_the_nineteen_names(cfg, monkeypatch):
++    _available_models(monkeypatch, list(NAMES))
++    models = cfg.queue()["capabilities"]["runtime_models"]
++    assert models == NAMES
++    assert isinstance(models, list)
++
++
++def test_12_queue_lists_the_fallback(cfg, monkeypatch):
++    def broken():
++        raise RuntimeError("no list")
++
++    monkeypatch.setattr(sys.modules["faster_whisper"], "available_models", broken)
++    assert cfg.queue()["capabilities"]["runtime_models"] == list(subgen._FALLBACK_RUNTIME_MODELS)
++
++
++def test_13_whispercpp_lists_no_models(cfg, monkeypatch):
++    monkeypatch.setattr(subgen, "transcribe_backend", "whispercpp")
++    caps = cfg.queue()["capabilities"]
++    assert caps["runtime_models"] == []
++    assert caps["runtime_config"] is False
++
++
++def test_14_whispercpp_refuses_before_reading_the_model_list(cfg, monkeypatch):
++    monkeypatch.setattr(subgen, "transcribe_backend", "whispercpp")
++    calls = []
++
++    def boom():
++        calls.append(1)
++        raise AssertionError("the model list must not be read for whisper.cpp")
++
++    monkeypatch.setattr(subgen, "_runtime_models", boom)
++    r = cfg.post(model="turbo")
++    assert r.status_code == 501
++    assert r.json()["reason"] == "unsupported_backend"
++    assert cfg.loads == []
++    assert cfg.queue()["capabilities"]["runtime_models"] == []
++    assert calls == []
+-- 
+2.56.1.windows.2
+
