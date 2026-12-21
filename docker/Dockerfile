@@ -28,7 +28,7 @@
 # [#27] 12.8 -> 12.9 was made for torch's cu129 wheels. The image no longer
 # ships torch (see NO TORCH below); the base stays at 12.9.1 because that is
 # the cuBLAS and cuDNN pair the GPU checks ran on.
-FROM nvidia/cuda:12.9.1-cudnn-runtime-ubuntu22.04
+FROM nvidia/cuda:12.9.2-cudnn-runtime-ubuntu22.04
 
 # [#63] LAYER ORDER IS A DOWNLOAD-SIZE DECISION. Every layer below a changed
 # instruction is rebuilt and becomes a NEW blob users must pull. Until r10 the
