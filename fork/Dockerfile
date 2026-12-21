@@ -10,7 +10,7 @@
 # Upstream's image has no pip (purged in its security-upgrade layer), so the
 # one extra package is installed in a throwaway stage and copied in.
 
-FROM python:3.10-slim AS onnx-asr
+FROM python:3.15-slim AS onnx-asr
 COPY --from=fork requirements.txt /fork-requirements.txt
 RUN python3 -m pip install --no-cache-dir --disable-pip-version-check --no-deps \
         --target /out -r /fork-requirements.txt
