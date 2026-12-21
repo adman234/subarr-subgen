@@ -32,13 +32,17 @@ as soon as subgen creates the model (at startup and before each job).
 
 from __future__ import annotations
 
+import ctypes
 import gc
 import io
 import logging
 import math
 import os
+import platform
 import shutil
+import struct
 import subprocess
+import sys
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -174,6 +178,88 @@ def _env_bool(name: str, default: bool) -> bool:
     if val is None or not val.strip():
         return default
     return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+# ---- AMX guard ---------------------------------------------------------------------------------
+# Some VMs on Intel CPUs with AMX (Sapphire/Emerald Rapids; GitHub's runners among
+# them) grant a process AMX tile permission but do not restore the tile registers
+# after a context switch. ONNX Runtime's AMX int8 GEMM then returns wrong numbers at
+# random: Parakeet int8 turned the smoke test's clip into "And so my fellow. Yeah,
+# What's your Yeah". microsoft/onnxruntime#33247, fixed in releases that need
+# Python 3.11, while the image is Python 3.10 (onnxruntime 1.23.2).
+# Before the first model loads, a seccomp filter makes the AMX permission request
+# (arch_prctl ARCH_REQ_XCOMP_PERM) fail with EPERM, so ONNX Runtime (and
+# CTranslate2's oneDNN for Whisper) use their AVX-512/AVX2 int8 kernels instead.
+# Bare-metal hosts lose little; PARAKEET_ALLOW_AMX=true skips the guard.
+
+_AMX_GUARD = {"state": ""}
+_SYS_ARCH_PRCTL = 158
+_SYS_SECCOMP = 317
+_ARCH_GET_XCOMP_PERM = 0x1022
+_ARCH_REQ_XCOMP_PERM = 0x1023
+_XFEATURE_XTILEDATA = 18
+_AUDIT_ARCH_X86_64 = 0xC000003E
+
+
+def _amx_filter() -> bytes:
+    """Classic BPF: arch_prctl(ARCH_REQ_XCOMP_PERM, ...) on x86-64 returns EPERM, everything else is allowed."""
+    ld, jeq, ret = 0x20, 0x15, 0x06  # BPF_LD|W|ABS, BPF_JMP|JEQ|K, BPF_RET|K
+    allow, eperm = 0x7FFF0000, 0x00050000 | 1  # SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO | EPERM
+    prog = [
+        (ld, 0, 0, 4),                          # A = seccomp_data.arch
+        (jeq, 0, 5, _AUDIT_ARCH_X86_64),        # not x86-64: allow
+        (ld, 0, 0, 0),                          # A = seccomp_data.nr
+        (jeq, 0, 3, _SYS_ARCH_PRCTL),           # not arch_prctl: allow
+        (ld, 0, 0, 16),                         # A = low 32 bits of args[0]
+        (jeq, 0, 1, _ARCH_REQ_XCOMP_PERM),      # another arch_prctl: allow
+        (ret, 0, 0, eperm),
+        (ret, 0, 0, allow),
+    ]
+    return b"".join(struct.pack("=HBBI", *ins) for ins in prog)
+
+
+def amx_guard() -> str:
+    """Refuse AMX tile permission for this process (all threads) before ONNX Runtime asks for it.
+
+    Returns the state, also logged once: "installed", "already-granted" (too late: something got AMX
+    first), "allowed" (PARAKEET_ALLOW_AMX), "not-applicable" (not Linux x86-64) or "failed: <why>".
+    """
+    if _AMX_GUARD["state"]:
+        return _AMX_GUARD["state"]
+    state = _install_amx_guard()
+    _AMX_GUARD["state"] = state
+    log = logging.warning if state.startswith(("failed", "already")) else logging.info
+    log(f"AMX guard: {state}")
+    return state
+
+
+def _install_amx_guard() -> str:
+    if _env_bool("PARAKEET_ALLOW_AMX", False):
+        return "allowed"
+    if not sys.platform.startswith("linux") or platform.machine().lower() not in ("x86_64", "amd64"):
+        return "not-applicable"
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.syscall.restype = ctypes.c_long
+        perm = ctypes.c_ulong(0)
+        if libc.syscall(_SYS_ARCH_PRCTL, _ARCH_GET_XCOMP_PERM, ctypes.byref(perm)) == 0 \
+                and perm.value & (1 << _XFEATURE_XTILEDATA):
+            return "already-granted"
+        if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS, needed for an unprivileged filter
+            return f"failed: no_new_privs errno {ctypes.get_errno()}"
+        code = _amx_filter()
+        buf = ctypes.create_string_buffer(code, len(code))
+
+        class SockFprog(ctypes.Structure):
+            _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+
+        fprog = SockFprog(len(code) // 8, ctypes.cast(buf, ctypes.c_void_p))
+        # seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, ...): every thread, not just this one.
+        if libc.syscall(_SYS_SECCOMP, 1, 1, ctypes.byref(fprog)) != 0:
+            return f"failed: seccomp errno {ctypes.get_errno()}"
+        return "installed"
+    except (OSError, AttributeError) as e:
+        return f"failed: {e}"
 
 
 def _default_threads() -> int:
@@ -404,6 +490,7 @@ class ParakeetHybridModel:
         return obj
 
     def _ensure_parakeet(self):
+        amx_guard()
         with self._lock:
             if self._asr is not None:
                 return self._asr
@@ -441,6 +528,7 @@ class ParakeetHybridModel:
             return self._asr
 
     def _ensure_whisper(self):
+        amx_guard()
         with self._lock:
             if self._whisper is None:
                 logging.info("Loading Whisper model for language detection / fallback")

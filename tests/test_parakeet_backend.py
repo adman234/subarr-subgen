@@ -312,3 +312,56 @@ def test_a_failed_first_download_raises(fake_hub, tmp_path):
 
     with pytest.raises(OSError):
         pb.ParakeetHybridModel._load_into(str(tmp_path / "m"), load, "nemo-parakeet-tdt-0.6b-v3")
+
+
+# ---- AMX guard (microsoft/onnxruntime#33247) --------------------------------------------------
+
+def test_amx_filter_is_eight_bpf_instructions():
+    code = pb._amx_filter()
+    assert len(code) == 8 * 8
+
+
+def test_amx_guard_can_be_turned_off_and_runs_once(monkeypatch):
+    monkeypatch.setitem(pb._AMX_GUARD, "state", "")
+    monkeypatch.setenv("PARAKEET_ALLOW_AMX", "true")
+    assert pb.amx_guard() == "allowed"
+    monkeypatch.setenv("PARAKEET_ALLOW_AMX", "false")
+    assert pb.amx_guard() == "allowed"  # decided once per process
+
+
+def test_amx_guard_is_linux_x86_only(monkeypatch):
+    monkeypatch.setitem(pb._AMX_GUARD, "state", "")
+    monkeypatch.delenv("PARAKEET_ALLOW_AMX", raising=False)
+    monkeypatch.setattr(pb.sys, "platform", "win32")
+    assert pb.amx_guard() == "not-applicable"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or __import__("platform").machine() != "x86_64",
+                    reason="seccomp filter is Linux x86-64 only")
+def test_amx_guard_refuses_the_permission_request_in_every_thread():
+    """In a child process (a seccomp filter cannot be removed): after the guard, asking for AMX tile data fails
+    with EPERM, also from a thread started before the guard, and other arch_prctl calls still work."""
+    import subprocess
+    import textwrap
+    code = textwrap.dedent(f"""
+        import ctypes, importlib.util, sys, threading
+        spec = importlib.util.spec_from_file_location("parakeet_backend", {str(BACKEND)!r})
+        pb = importlib.util.module_from_spec(spec); sys.modules["parakeet_backend"] = pb; spec.loader.exec_module(pb)
+        libc = ctypes.CDLL(None, use_errno=True)
+        go, done, out = threading.Event(), threading.Event(), {{}}
+        def early():
+            go.wait()
+            out["thread"] = (libc.syscall(158, 0x1023, 18), ctypes.get_errno())
+            done.set()
+        threading.Thread(target=early).start()
+        print(pb.amx_guard())
+        rc = libc.syscall(158, 0x1023, 18); err = ctypes.get_errno()
+        go.set(); done.wait(5)
+        perm = ctypes.c_ulong(0)
+        print(rc, err, out["thread"], libc.syscall(158, 0x1022, ctypes.byref(perm)))
+    """)
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=False)
+    assert r.returncode == 0, r.stderr
+    state, result = r.stdout.splitlines()[:2]
+    assert state == "installed", r.stdout
+    assert result == "-1 1 (-1, 1) 0", result  # EPERM in this thread and the early one; ARCH_GET_XCOMP_PERM works
