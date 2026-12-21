@@ -49,12 +49,14 @@ unchanged.
 |---|---|---|
 | `TRANSCRIBE_BACKEND` | `faster-whisper` (baked by upstream) | `parakeet` enables this backend |
 | `PARAKEET_MODEL` | `nemo-parakeet-tdt-0.6b-v3` | any onnx-asr Parakeet model |
+| `PARAKEET_MODEL_REVISION` | (pinned) | Hugging Face revision of the Parakeet model. The v2/v3 models and Silero VAD are pinned to the revisions the smoke test passed (`MODEL_REVISIONS` in `fork/parakeet_backend.py`); `main` follows the newest upload. A copy of another revision is downloaded again once. |
 | `PARAKEET_QUANTIZATION` | `int8` | `none` for fp32 |
 | `PARAKEET_THREADS` | `0` | 0 = one per CPU the container is pinned to |
 | `PARAKEET_FALLBACK` | `whisper` | `none` to fail unsupported languages instead |
 | `PARAKEET_LANGUAGES` | (model default) | override the supported-language list |
 | `PARAKEET_MAX_SEGMENT_S` | `20` | longest VAD segment sent to Parakeet |
 | `PARAKEET_BATCH_SIZE` | `1` | VAD segments per encoder call; higher = more peak RAM for little CPU speedup |
+| `PARAKEET_ALLOW_AMX` | `false` | Before the first model loads, the backend refuses Intel AMX to the process (a seccomp filter on `arch_prctl(ARCH_REQ_XCOMP_PERM)`), because on some VMs ONNX Runtime 1.23's AMX int8 kernels return wrong results ([onnxruntime#33247](https://github.com/microsoft/onnxruntime/issues/33247)). `true` skips that. |
 | `PARAKEET_CPU_MEM_ARENA` | `false` | `true` re-enables ONNX Runtime's CPU arena (keeps its peak memory for the life of the model) |
 | `PARAKEET_VAD_THRESHOLD` / `_MIN_SILENCE_MS` / `_SPEECH_PAD_MS` | `0.5` / `300` / `100` | Silero VAD tuning |
 | `EAGER_MODEL_LOAD` | `false` | Parakeet only: `true` loads Parakeet as soon as subgen creates the model (startup, and before each job after an unload). With `faster-whisper`, upstream always loads the model at startup in the background. |

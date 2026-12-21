@@ -40,6 +40,10 @@ def main() -> None:
     segments, info, text = run(model, wav, language="en", task="transcribe", beam_size=5,
                                word_timestamps=True, vad_filter=True)
     print(text)
+    guard = parakeet_backend.amx_guard()
+    print(f"AMX guard: {guard}")
+    if sys.platform.startswith("linux") and not os.getenv("PARAKEET_ALLOW_AMX"):
+        assert guard == "installed", guard
     print(f"transcribed in {time.time() - t0:.1f}s (incl. download), language={info.language}, duration={info.duration:.1f}s")
     assert "ask not what your country can do for you" in words_only(text), text
     assert info.language == "en" and info.duration > 10
