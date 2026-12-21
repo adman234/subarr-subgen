@@ -8,6 +8,11 @@
       "enabled": false
     },
     {
+      "description": "The image runs Python 3.10 (upstream's Ubuntu 22.04 base). onnx-asr 0.13+ needs Python 3.11, and its API changed (batch_size moved to recognize()). Lift this when upstream moves to a newer Python.",
+      "matchPackageNames": ["onnx-asr"],
+      "allowedVersions": "<0.13"
+    },
+    {
       "description": "pr.yml tests every PR, so merge minor and patch updates once it passes",
       "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
       "automerge": true
