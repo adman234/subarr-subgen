@@ -8,9 +8,11 @@
 # has to merge Dockerfile or constraints changes: they come in as they are.
 #
 # Upstream's image has no pip (purged in its security-upgrade layer), so the
-# one extra package is installed in a throwaway stage and copied in.
+# one extra package is installed in a throwaway stage and copied in. That stage
+# must run the base image's Python (3.10), so pip picks versions the image can
+# import; renovate.json keeps Renovate from moving it.
 
-FROM python:3.15-slim AS onnx-asr
+FROM python:3.10-slim AS onnx-asr
 COPY --from=fork requirements.txt /fork-requirements.txt
 RUN python3 -m pip install --no-cache-dir --disable-pip-version-check --no-deps \
         --target /out -r /fork-requirements.txt

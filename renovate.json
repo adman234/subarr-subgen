@@ -13,6 +13,11 @@
       "allowedVersions": "<0.13"
     },
     {
+      "description": "Python versions follow upstream, not the newest release: fork/Dockerfile's onnx-asr stage must match the image's Python 3.10, and fork-image.yml's smoke test uses pr.yml's 3.11 (docker/constraints.txt pins, such as ctranslate2, have no wheels for newer Pythons). Change them by hand when upstream moves.",
+      "matchDepNames": ["python"],
+      "enabled": false
+    },
+    {
       "description": "pr.yml tests every PR, so merge minor and patch updates once it passes",
       "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
       "automerge": true
