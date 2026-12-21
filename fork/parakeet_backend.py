@@ -516,9 +516,9 @@ class ParakeetHybridModel:
                 ),
                 "silero",
             )
+            # onnx-asr 0.13+ takes batch_size in recognize(), not in with_vad().
             self._asr = asr.with_vad(
                 vad,
-                batch_size=self.batch_size,
                 max_speech_duration_s=self.max_segment_s,
                 min_silence_duration_ms=float(os.getenv("PARAKEET_VAD_MIN_SILENCE_MS", "300")),
                 speech_pad_ms=float(os.getenv("PARAKEET_VAD_SPEECH_PAD_MS", "100")),
@@ -607,7 +607,7 @@ class ParakeetHybridModel:
         total = len(wave) / SAMPLE_RATE
         last_end = 0.0
         count = 0
-        for seg in asr.recognize(wave, sample_rate=SAMPLE_RATE):
+        for seg in asr.recognize(wave, sample_rate=SAMPLE_RATE, batch_size=self.batch_size):
             text = (seg.text or "").strip()
             if not text:
                 continue

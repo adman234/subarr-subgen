@@ -3,6 +3,11 @@
   "extends": ["local>adman234/renovate-config"],
   "packageRules": [
     {
+      "description": "Only the fork's own files. Everything else is upstream's (coaxk/subarr-subgen) and arrives with Sync fork; editing it here would conflict at the next sync and break the fork-layer checks (CUDA_BASE must match upstream's docker/Dockerfile).",
+      "matchFileNames": ["!fork/**", "!.github/workflows/fork-*.yml"],
+      "enabled": false
+    },
+    {
       "description": "pr.yml tests every PR, so merge minor and patch updates once it passes",
       "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
       "automerge": true

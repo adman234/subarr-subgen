@@ -31,7 +31,9 @@ class _Seg:
 
 
 class _FakeAsr:
-    def recognize(self, wave, sample_rate):
+    # batch_size is required, as onnx-asr 0.13+ takes it here rather than in with_vad()
+    def recognize(self, wave, sample_rate, batch_size):
+        assert batch_size >= 1
         return iter([_Seg(0.5, 3.0, "Hello there.", [" Hello", " there", "."], [0.0, 0.4, 0.8])])
 
 
@@ -156,7 +158,7 @@ def test_same_frame_tokens_stay_monotonic():
 
 def test_overlapping_vad_segments_stay_monotonic():
     class _LoopAsr:
-        def recognize(self, wave, sample_rate):
+        def recognize(self, wave, sample_rate, batch_size):
             toks = [" little", " bit", " of", " a", " little", " bit", "."]
             yield _Seg(570.0, 581.4, "x", toks, [9.9] * len(toks))
             yield _Seg(581.3, 583.0, "Okay.", [" Okay", "."], [0.0, 0.3])
