@@ -71,6 +71,18 @@ jobs:
       - name: pytest
         run: python -m pytest -q
 
+      - name: DIAGNOSTIC (temporary) cpu, fp32, newer onnxruntime
+        continue-on-error: true
+        run: |
+          lscpu | grep -E "Model name|Vendor ID|^Flags" | sed -E 's/^(Flags:).*/\1/' ; lscpu | grep -oE "avx512[a-z_]*|amx[a-z_]*|avx_vnni" | sort -u | tr '\n' ' '; echo
+          curl -fsSL --retry 3 -o /tmp/jfk.wav https://github.com/ggml-org/whisper.cpp/raw/b0a11594aec50892a02cd8d129eee2dfe93a8bb8/samples/jfk.wav
+          echo "== fp32, onnxruntime 1.23.2"; PARAKEET_QUANTIZATION=none python fork/parakeet-smoke.py /tmp/m-fp32 /tmp/jfk.wav 2>&1 | grep -vE "it/s\]" | tail -3 || true
+          echo "== int8, onnxruntime 1.23.2, ORT_DISABLE_AVX512"; python - <<'PY' || true
+          import onnxruntime as ort; print(ort.__version__, ort.get_device(), ort.get_available_providers())
+          PY
+          python -m venv /tmp/ort && /tmp/ort/bin/pip install -q --disable-pip-version-check "$(grep -E '^numpy==' docker/constraints.txt)" onnxruntime==1.32.0 "$(grep -E '^huggingface_hub==' docker/constraints.txt)" "$(grep -E '^faster-whisper==' docker/constraints.txt)" "$(grep -E '^ctranslate2==' docker/constraints.txt)" "$(grep -E '^av==' docker/constraints.txt)" "$(grep -E '^tokenizers==' docker/constraints.txt)" && /tmp/ort/bin/pip install -q --no-deps -r fork/requirements.txt
+          echo "== int8, onnxruntime 1.32.0"; /tmp/ort/bin/python fork/parakeet-smoke.py /tmp/m-ort132 /tmp/jfk.wav 2>&1 | grep -vE "it/s\]" | tail -3 || true
+
       - name: real-model smoke test
         run: |
           # Pinned to the commit that added the sample, so the test input cannot change.
