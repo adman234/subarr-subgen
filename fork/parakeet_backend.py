@@ -40,6 +40,7 @@ import os
 import shutil
 import subprocess
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, Iterator
 
@@ -59,6 +60,64 @@ PARAKEET_V2_LANGUAGES = frozenset({"en"})
 _MAX_WORD_DURATION_S = 1.5
 _MIN_WORD_DURATION_S = 0.05
 _COMPLETE_MARKER = ".subgen-complete"
+
+# The Hugging Face revisions fork/parakeet-smoke.py was last run against. onnx-asr
+# downloads a repo's newest files, and istupakov's repos change under it: on
+# 2026-12-20 "Update INT8 decoder quantization" made v3 int8 transcribe garbage
+# with onnx-asr 0.12.0. Move a pin only together with a passing smoke test.
+# PARAKEET_MODEL_REVISION overrides the Parakeet model's pin ("main" = newest).
+MODEL_REVISIONS = {
+    "istupakov/parakeet-tdt-0.6b-v3-onnx": "676e7dfc730a954fba4463b3c03611ab513fa273",  # 2026-12-13
+    "istupakov/parakeet-tdt-0.6b-v2-onnx": "5ac8d5d6b28c87dea37b33896e08e89bf2d352cb",  # 2026-12-13
+    "istupakov/silero-vad-onnx": "4eb445749f1adca3812a6a971e870c7d344d733d",  # 2026-12-13
+}
+# onnx-asr's names for those repos (onnx_asr/resolver.py).
+_MODEL_REPOS = {
+    "nemo-parakeet-tdt-0.6b-v3": "istupakov/parakeet-tdt-0.6b-v3-onnx",
+    "nemo-parakeet-tdt-0.6b-v2": "istupakov/parakeet-tdt-0.6b-v2-onnx",
+    "silero": "istupakov/silero-vad-onnx",
+}
+
+
+def model_revision(name: str) -> str:
+    """The pinned revision for an onnx-asr model name or repo id, '' when it follows the repo's newest files."""
+    repo = _MODEL_REPOS.get(name, name)
+    rev = MODEL_REVISIONS.get(repo, "")
+    if name != "silero":
+        rev = os.getenv("PARAKEET_MODEL_REVISION", "").strip() or rev
+    return "" if rev == "main" else rev
+
+
+@contextmanager
+def _pinned_downloads(name: str):
+    """While onnx-asr loads ``name``, its Hugging Face downloads of that repo use the pinned revision.
+
+    onnx-asr has no revision argument; it calls huggingface_hub.snapshot_download and hf_hub_download
+    (imported at call time), so both are wrapped here for that one repo.
+    """
+    rev = model_revision(name)
+    repo = _MODEL_REPOS.get(name, name)
+    if not rev:
+        yield
+        return
+    import huggingface_hub as hub
+
+    originals = {fn: getattr(hub, fn) for fn in ("snapshot_download", "hf_hub_download")}
+
+    def pinned(fn):
+        def call(repo_id, *args, **kwargs):
+            if repo_id == repo:
+                kwargs.setdefault("revision", rev)
+            return fn(repo_id, *args, **kwargs)
+        return call
+
+    for attr, fn in originals.items():
+        setattr(hub, attr, pinned(fn))
+    try:
+        yield
+    finally:
+        for attr, fn in originals.items():
+            setattr(hub, attr, fn)
 
 
 # --------------------------------------------------------------------------
@@ -308,25 +367,40 @@ class ParakeetHybridModel:
         return os.path.join(self.model_root, "onnx-asr", f"{safe}{suffix}")
 
     @staticmethod
-    def _load_into(target: str, load: Callable[[str], object]):
+    def _load_into(target: str, load: Callable[[str], object], name: str = ""):
         """Load a model from ``target``, downloading it there first if needed.
 
         onnx-asr treats an existing directory as an offline model, so a download
         cut short would otherwise never be retried. Downloads go to a
         ``.partial`` directory that is only renamed once loading succeeded.
+        The marker records the revision: a copy of another revision (or an older
+        "ok" marker) is downloaded again, and kept if that download fails.
         """
         marker = os.path.join(target, _COMPLETE_MARKER)
+        want = f"revision={model_revision(name) or 'main'}"
+        have = ""
         if os.path.isfile(marker):
-            return load(target)
-        if os.path.isdir(target):
-            shutil.rmtree(target, ignore_errors=True)
+            with open(marker, encoding="utf-8") as f:
+                have = f.read().strip()
+            if have == want or (want == "revision=main" and have):
+                return load(target)
         partial = target + ".partial"
         shutil.rmtree(partial, ignore_errors=True)
         os.makedirs(os.path.dirname(target), exist_ok=True)
-        obj = load(partial)
+        try:
+            with _pinned_downloads(name):
+                obj = load(partial)
+        except Exception:
+            shutil.rmtree(partial, ignore_errors=True)
+            if not have:
+                raise
+            logging.warning(f"Could not download {name} ({want}); using the copy in {target} ({have})", exc_info=True)
+            return load(target)
+        if os.path.isdir(target):
+            shutil.rmtree(target, ignore_errors=True)
         os.replace(partial, target)
         with open(marker, "w", encoding="utf-8") as f:
-            f.write("ok\n")
+            f.write(want + "\n")
         return obj
 
     def _ensure_parakeet(self):
@@ -346,12 +420,14 @@ class ParakeetHybridModel:
                     self.model_name, path, quantization=self.quantization,
                     sess_options=self._session_options(), providers=providers,
                 ),
+                self.model_name,
             )
             vad = self._load_into(
                 os.path.join(self.model_root, "onnx-asr", "silero-vad"),
                 lambda path: onnx_asr.load_vad(
                     "silero", path, sess_options=self._session_options(), providers=providers,
                 ),
+                "silero",
             )
             self._asr = asr.with_vad(
                 vad,

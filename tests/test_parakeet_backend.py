@@ -214,3 +214,101 @@ def test_onnx_memory_knobs_are_configurable(monkeypatch, tmp_path):
     m = pb.ParakeetHybridModel(whisper_loader=lambda: None, model_root=str(tmp_path))
     assert m._session_options().enable_cpu_mem_arena is True
     assert m.batch_size == 8
+
+
+# ---- pinned model revisions -------------------------------------------------------------------
+
+V3 = "istupakov/parakeet-tdt-0.6b-v3-onnx"
+
+
+@pytest.fixture()
+def fake_hub(monkeypatch):
+    """A stand-in huggingface_hub that records the revision of every download."""
+    import types
+    calls = []
+    hub = types.ModuleType("huggingface_hub")
+    hub.snapshot_download = lambda repo_id, **kw: calls.append(("snapshot", repo_id, kw.get("revision")))
+    hub.hf_hub_download = lambda repo_id, filename, **kw: calls.append(("file", repo_id, kw.get("revision")))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.delenv("PARAKEET_MODEL_REVISION", raising=False)
+    return hub, calls
+
+
+def _onnx_asr_like_load(path):
+    """What onnx_asr.load_model does: import the hub functions at call time and download the repo."""
+    from huggingface_hub import hf_hub_download, snapshot_download
+    hf_hub_download(V3, "config.json", local_dir=path)
+    snapshot_download(V3, local_dir=path)
+    snapshot_download("someone/else", local_dir=path)
+    pathlib.Path(path).mkdir(parents=True, exist_ok=True)
+    return "model"
+
+
+def test_every_parakeet_repo_is_pinned():
+    for name in ("nemo-parakeet-tdt-0.6b-v3", "nemo-parakeet-tdt-0.6b-v2", "silero"):
+        assert len(pb.model_revision(name)) == 40
+
+
+def test_downloads_use_the_pinned_revision_for_that_repo_only(fake_hub, tmp_path):
+    hub, calls = fake_hub
+    snapshot = hub.snapshot_download
+    target = str(tmp_path / "m")
+    assert pb.ParakeetHybridModel._load_into(target, _onnx_asr_like_load, "nemo-parakeet-tdt-0.6b-v3") == "model"
+    pin = pb.MODEL_REVISIONS[V3]
+    assert calls == [("file", V3, pin), ("snapshot", V3, pin), ("snapshot", "someone/else", None)]
+    assert hub.snapshot_download is snapshot  # restored
+    assert (tmp_path / "m" / ".subgen-complete").read_text().strip() == f"revision={pin}"
+
+
+def test_revision_override_and_main(fake_hub, monkeypatch, tmp_path):
+    _hub, calls = fake_hub
+    monkeypatch.setenv("PARAKEET_MODEL_REVISION", "abc123")
+    assert pb.model_revision("nemo-parakeet-tdt-0.6b-v3") == "abc123"
+    assert pb.model_revision("silero") == pb.MODEL_REVISIONS["istupakov/silero-vad-onnx"]
+    monkeypatch.setenv("PARAKEET_MODEL_REVISION", "main")
+    pb.ParakeetHybridModel._load_into(str(tmp_path / "m"), _onnx_asr_like_load, "nemo-parakeet-tdt-0.6b-v3")
+    assert calls[0] == ("file", V3, None)
+
+
+def _complete(tmp_path, text):
+    target = tmp_path / "m"
+    target.mkdir()
+    (target / ".subgen-complete").write_text(text)
+    return str(target)
+
+
+def test_a_copy_of_the_pinned_revision_loads_without_download(fake_hub, tmp_path):
+    _hub, calls = fake_hub
+    target = _complete(tmp_path, f"revision={pb.MODEL_REVISIONS[V3]}\n")
+    seen = []
+    pb.ParakeetHybridModel._load_into(target, lambda p: seen.append(p), "nemo-parakeet-tdt-0.6b-v3")
+    assert seen == [target] and calls == []
+
+
+def test_an_older_copy_is_downloaded_again(fake_hub, tmp_path):
+    target = _complete(tmp_path, "ok\n")  # written before revisions were pinned
+    assert pb.ParakeetHybridModel._load_into(target, _onnx_asr_like_load, "nemo-parakeet-tdt-0.6b-v3") == "model"
+    assert (tmp_path / "m" / ".subgen-complete").read_text().startswith("revision=")
+    assert not (tmp_path / "m.partial").exists()
+
+
+def test_a_failed_download_keeps_the_older_copy(fake_hub, tmp_path):
+    target = _complete(tmp_path, "ok\n")
+    seen = []
+
+    def load(path):
+        if path.endswith(".partial"):
+            raise OSError("offline")
+        seen.append(path)
+        return "old"
+
+    assert pb.ParakeetHybridModel._load_into(target, load, "nemo-parakeet-tdt-0.6b-v3") == "old"
+    assert seen == [target] and (tmp_path / "m" / ".subgen-complete").read_text() == "ok\n"
+
+
+def test_a_failed_first_download_raises(fake_hub, tmp_path):
+    def load(path):
+        raise OSError("offline")
+
+    with pytest.raises(OSError):
+        pb.ParakeetHybridModel._load_into(str(tmp_path / "m"), load, "nemo-parakeet-tdt-0.6b-v3")

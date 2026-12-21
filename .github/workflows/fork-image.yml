@@ -73,7 +73,8 @@ jobs:
 
       - name: real-model smoke test
         run: |
-          curl -fsSL --retry 3 -o /tmp/jfk.wav https://github.com/ggml-org/whisper.cpp/raw/master/samples/jfk.wav
+          # Pinned to the commit that added the sample, so the test input cannot change.
+          curl -fsSL --retry 3 -o /tmp/jfk.wav https://github.com/ggml-org/whisper.cpp/raw/b0a11594aec50892a02cd8d129eee2dfe93a8bb8/samples/jfk.wav
           python fork/parakeet-smoke.py /tmp/models /tmp/jfk.wav
 
   image:

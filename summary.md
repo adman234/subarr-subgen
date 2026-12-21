@@ -166,6 +166,7 @@ Both images build from `main` on every push (there is no `gpu` branch any more).
 |---|---|---|---|
 | `TRANSCRIBE_BACKEND` | `whisper` | `parakeet` | backend |
 | `PARAKEET_MODEL` | `nemo-parakeet-tdt-0.6b-v3` | same | v2 = English-only |
+| `PARAKEET_MODEL_REVISION` | pinned (`MODEL_REVISIONS`) | unset | `main` = newest upload |
 | `PARAKEET_QUANTIZATION` | `int8` | `int8` | `none` = fp32 |
 | `PARAKEET_THREADS` | `0` | `0` | 0 = one per pinned CPU (`sched_getaffinity`) |
 | `PARAKEET_FALLBACK` | `whisper` | `whisper` | or `none` |

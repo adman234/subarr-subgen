@@ -49,6 +49,7 @@ unchanged.
 |---|---|---|
 | `TRANSCRIBE_BACKEND` | `faster-whisper` (baked by upstream) | `parakeet` enables this backend |
 | `PARAKEET_MODEL` | `nemo-parakeet-tdt-0.6b-v3` | any onnx-asr Parakeet model |
+| `PARAKEET_MODEL_REVISION` | (pinned) | Hugging Face revision of the Parakeet model. The v2/v3 models and Silero VAD are pinned to the revisions the smoke test passed (`MODEL_REVISIONS` in `fork/parakeet_backend.py`); `main` follows the newest upload. A copy of another revision is downloaded again once. |
 | `PARAKEET_QUANTIZATION` | `int8` | `none` for fp32 |
 | `PARAKEET_THREADS` | `0` | 0 = one per CPU the container is pinned to |
 | `PARAKEET_FALLBACK` | `whisper` | `none` to fail unsupported languages instead |
